@@ -1,0 +1,352 @@
+import 'dart:io';
+
+import 'package:drift/drift.dart' hide isNotNull, isNull;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:skiddo_library_poc/db/poc_database.dart';
+import 'package:skiddo_library_poc/platform/mediastore_client.dart';
+import 'package:skiddo_library_poc/services/library_benchmark_service.dart';
+import 'package:sqlite3/sqlite3.dart' as raw_sqlite;
+
+class _FakeMediaStoreClient extends MediaStoreClient {
+  List<MediaStoreAudioItem> items = [];
+  Map<String, Sha256Result> hashes = {};
+  bool permissionGranted = true;
+
+  @override
+  Future<MediaPermissionStatus> getPermissionStatus() async {
+    return MediaPermissionStatus(
+      sdkInt: 37,
+      requiredPermission: 'android.permission.READ_MEDIA_AUDIO',
+      granted: permissionGranted,
+      shouldShowRationale: false,
+      status: permissionGranted ? 'granted' : 'denied',
+    );
+  }
+
+  @override
+  Future<MediaStorePageResult> queryAudioPage({
+    int offset = 0,
+    int limit = 100,
+    int sinceDateModifiedSec = 0,
+    int minDurationMs = 0,
+    String? relativePathPrefix,
+  }) async {
+    final filtered = items.where((i) {
+      if (sinceDateModifiedSec > 0 && i.dateModifiedSec < sinceDateModifiedSec) {
+        return false;
+      }
+      if (minDurationMs > 0 && i.durationMs < minDurationMs) return false;
+      return true;
+    }).toList();
+    final slice = filtered.skip(offset).take(limit).toList();
+    return MediaStorePageResult(
+      items: slice,
+      hasMore: offset + slice.length < filtered.length,
+      elapsedMs: 1.0,
+      queryMode: 'fake_in_memory',
+    );
+  }
+
+  @override
+  Future<Sha256Result> computeSha256(String uri) async {
+    return hashes[uri] ??
+        const Sha256Result(
+          sha256: null,
+          bytesRead: 0,
+          elapsedMs: 0.1,
+          error: 'FileNotFoundException: missing',
+        );
+  }
+}
+
+MediaStoreAudioItem _audioItem({
+  required int id,
+  required String title,
+  String? artist = 'Test Artist',
+  int size = 102400,
+  int modifiedSec = 1000,
+  int durationMs = 15000,
+}) =>
+    MediaStoreAudioItem(
+      mediaStoreId: id,
+      uri: 'content://media/external/audio/media/$id',
+      title: title,
+      artist: artist,
+      album: 'Test Album',
+      albumId: 1,
+      durationMs: durationMs,
+      mimeType: 'audio/mpeg',
+      sizeBytes: size,
+      dateModifiedSec: modifiedSec,
+      trackNumber: id,
+      year: 2026,
+      isMusic: true,
+      displayName: '$title.mp3',
+      relativePath: 'Music/Test/',
+    );
+
+void main() {
+  group('PocDatabase integrity, constraints, and migration', () {
+    test('creates v2 schema cleanly and reports pragmas on file DB', () async {
+      final tmp = await Directory.systemTemp.createTemp('skiddo_05b_pragmas_');
+      try {
+        final dbFile = File(p.join(tmp.path, 'test.sqlite'));
+        final db = PocDatabase(NativeDatabase(dbFile));
+        final pragmas = await db.inspectPragmas();
+        expect(pragmas['integrity_check'], 'ok');
+        expect(pragmas['journal_mode'], 'wal');
+        expect(pragmas['foreign_keys'], 1);
+        expect(pragmas['db_page_size_bytes'], 4096);
+        await db.close();
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('migrates schema v1 -> v2 preserving existing tracks', () async {
+      final tmp = await Directory.systemTemp.createTemp('skiddo_05b_mig_');
+      try {
+        final dbFile = File(p.join(tmp.path, 'migrate.sqlite'));
+        // Create raw v1 schema (without hash_error column).
+        final raw = raw_sqlite.sqlite3.open(dbFile.path);
+        raw.execute('''
+          CREATE TABLE tracks (
+            id TEXT NOT NULL PRIMARY KEY,
+            title TEXT NOT NULL,
+            artist TEXT,
+            album TEXT,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            track_number INTEGER,
+            year INTEGER,
+            normalized_candidate_key TEXT NOT NULL,
+            availability_status TEXT NOT NULL DEFAULT 'available',
+            hash_status TEXT NOT NULL DEFAULT 'pending',
+            content_sha256 TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+          );
+          CREATE TABLE file_references (
+            id TEXT NOT NULL PRIMARY KEY,
+            track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            uri TEXT NOT NULL UNIQUE,
+            media_store_id INTEGER,
+            mime_type TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            date_modified_sec INTEGER NOT NULL DEFAULT 0,
+            relative_path TEXT,
+            last_seen_scan_id TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1
+          );
+          CREATE TABLE scan_state (
+            id INTEGER NOT NULL PRIMARY KEY,
+            last_scan_id TEXT,
+            last_scan_started_at_ms INTEGER,
+            last_scan_completed_at_ms INTEGER,
+            last_max_date_modified_sec INTEGER NOT NULL DEFAULT 0,
+            total_tracks_indexed INTEGER NOT NULL DEFAULT 0
+          );
+          INSERT INTO tracks (id, title, normalized_candidate_key, created_at_ms, updated_at_ms)
+          VALUES ('trk_v1', 'Old Song', 'old song|', 100, 100);
+          PRAGMA user_version = 1;
+        ''');
+        raw.close();
+
+        final db = PocDatabase(NativeDatabase(dbFile));
+        final migrated = await db.select(db.tracks).getSingle();
+        expect(migrated.id, 'trk_v1');
+        expect(migrated.title, 'Old Song');
+        expect(migrated.hashError, isNull);
+
+        await (db.update(db.tracks)..where((t) => t.id.equals('trk_v1')))
+            .write(const TracksCompanion(hashError: Value('test_err')));
+        final updated = await db.select(db.tracks).getSingle();
+        expect(updated.hashError, 'test_err');
+        final pragmas = await db.inspectPragmas();
+        expect(pragmas['integrity_check'], 'ok');
+        await db.close();
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('enforces UNIQUE URI and cascades delete from tracks', () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      await db.into(db.tracks).insert(
+            TracksCompanion.insert(
+              id: 't1',
+              title: 'Song 1',
+              normalizedCandidateKey: 'song 1|',
+              createdAtMs: 1,
+              updatedAtMs: 1,
+            ),
+          );
+      await db.into(db.fileReferences).insert(
+            FileReferencesCompanion.insert(
+              id: 'r1',
+              trackId: 't1',
+              uri: 'content://media/external/audio/media/1',
+            ),
+          );
+      expect(
+        () => db.into(db.fileReferences).insert(
+              FileReferencesCompanion.insert(
+                id: 'r2',
+                trackId: 't1',
+                uri: 'content://media/external/audio/media/1',
+              ),
+            ),
+        throwsA(anything),
+      );
+      await (db.delete(db.tracks)..where((t) => t.id.equals('t1'))).go();
+      expect(await db.select(db.fileReferences).get(), isEmpty);
+      await db.close();
+    });
+
+    test('rolls back interrupted transaction and preserves integrity after reopen',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('skiddo_05b_tx_');
+      try {
+        final dbFile = File(p.join(tmp.path, 'tx.sqlite'));
+        final db1 = PocDatabase(NativeDatabase(dbFile));
+        await db1.into(db1.tracks).insert(
+              TracksCompanion.insert(
+                id: 'committed_1',
+                title: 'Committed',
+                normalizedCandidateKey: 'committed|',
+                createdAtMs: 1,
+                updatedAtMs: 1,
+              ),
+            );
+
+        try {
+          await db1.transaction(() async {
+            await db1.into(db1.tracks).insert(
+                  TracksCompanion.insert(
+                    id: 'partial_2',
+                    title: 'Should Roll Back',
+                    normalizedCandidateKey: 'should roll back|',
+                    createdAtMs: 2,
+                    updatedAtMs: 2,
+                  ),
+                );
+            throw StateError('Simulated crash mid-write');
+          });
+        } catch (_) {}
+        await db1.close();
+
+        // Simulate app restart.
+        final db2 = PocDatabase(NativeDatabase(dbFile));
+        final rows = await db2.select(db2.tracks).get();
+        expect(rows.map((r) => r.id).toList(), ['committed_1']);
+        final pragmas = await db2.inspectPragmas();
+        expect(pragmas['integrity_check'], 'ok');
+        await db2.close();
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+  });
+
+  group('Reconciliation, duplicates, and false metadata collisions', () {
+    test('handles full scan, incremental scan, modify, delete, and SHA-256 identity',
+        () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [
+          _audioItem(id: 1, title: 'Song A', modifiedSec: 100),
+          _audioItem(id: 2, title: 'Song A', modifiedSec: 101), // same metadata, diff bytes!
+          _audioItem(id: 3, title: 'Song A Copy', modifiedSec: 102), // diff name, same bytes as #1!
+        ]
+        ..hashes = {
+          'content://media/external/audio/media/1':
+              const Sha256Result(sha256: 'aaa111', bytesRead: 100, elapsedMs: 1),
+          'content://media/external/audio/media/2':
+              const Sha256Result(sha256: 'bbb222', bytesRead: 100, elapsedMs: 1),
+          'content://media/external/audio/media/3':
+              const Sha256Result(sha256: 'aaa111', bytesRead: 100, elapsedMs: 1),
+        };
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+
+      final full = await svc.scanMediaStore(incremental: false);
+      expect(full['added'], 3);
+
+      final hashRes = await svc.hashAllIndexedTracks();
+      expect(hashRes['hashed'], 3);
+      expect(hashRes['exact_sha256_duplicate_groups'], 1); // #1 and #3
+      expect(hashRes['metadata_collision_different_audio_groups'], 1); // #1 and #2
+
+      // Incremental unchanged -> 0 added, 0 updated.
+      final incr = await svc.scanMediaStore(incremental: true);
+      expect(incr['added'], 0);
+      expect(incr['updated'], 0);
+
+      // Modify #1 and delete #3 -> full scan detects 1 updated, 1 missing.
+      fake.items = [
+        _audioItem(id: 1, title: 'Song A (Edited)', size: 204800, modifiedSec: 200),
+        _audioItem(id: 2, title: 'Song A', modifiedSec: 101),
+      ];
+      final rescan = await svc.scanMediaStore(incremental: false);
+      expect(rescan['updated'], 1);
+      expect(rescan['missing_marked'], 1);
+
+      await db.close();
+    });
+
+    test('aborts full scan without marking tracks missing when permission is denied',
+        () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [
+          _audioItem(id: 1, title: 'Keep Me', artist: 'Artist A', modifiedSec: 100),
+          _audioItem(id: 2, title: 'Keep Me Too', artist: 'Artist B', modifiedSec: 101),
+        ];
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+
+      final initial = await svc.scanMediaStore(incremental: false);
+      expect(initial['added'], 2);
+
+      // Simulate Android 13+ silent empty cursor after permission revocation.
+      fake.permissionGranted = false;
+      fake.items = [];
+
+      await expectLater(
+        svc.scanMediaStore(incremental: false),
+        throwsA(isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          contains('PERMISSION_DENIED'),
+        )),
+      );
+
+      final tracksAfter = await db.select(db.tracks).get();
+      expect(tracksAfter, hasLength(2));
+      expect(
+        tracksAfter.every((t) => t.availabilityStatus == 'available'),
+        isTrue,
+      );
+
+      await db.close();
+    });
+  });
+
+  group('Desktop Drift/SQLite benchmarks (100 / 500 / 1,000 tracks)', () {
+    for (final n in [100, 500, 1000]) {
+      test('benchmarks $n synthetic rows on file DB', () async {
+        final tmp = await Directory.systemTemp.createTemp('skiddo_05b_bench_');
+        try {
+          final db = PocDatabase(NativeDatabase(File(p.join(tmp.path, 'bench.sqlite'))));
+          final svc = LibraryBenchmarkService(db: db, client: _FakeMediaStoreClient());
+          final res = await svc.runSyntheticDbBenchmark(n);
+          // ignore: avoid_print
+          print('DESKTOP_DB_BENCH_$n: $res');
+          expect(res['select_all_rows'], n);
+          await db.close();
+        } finally {
+          await tmp.delete(recursive: true);
+        }
+      });
+    }
+  });
+}

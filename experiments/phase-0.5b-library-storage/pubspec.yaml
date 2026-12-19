@@ -1,0 +1,27 @@
+name: skiddo_library_poc
+description: Disposable Phase 0.5b Android MediaStore, Drift/SQLite 16 KB, and SHA-256 feasibility PoC for Skiddo.
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.10.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  drift: ^2.35.0
+  drift_flutter: ^0.3.1
+  sqlite3: ^3.0.0
+  path_provider: ^2.1.6
+  path: ^1.9.1
+  crypto: ^3.0.7
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  drift_dev: ^2.35.0
+  build_runner: ^2.4.15
+
+flutter:
+  uses-material-design: true
