@@ -41,11 +41,12 @@
 | Check / Test | Environment | Status | Key Result |
 |---|---|---|---|
 | `flutter analyze --no-fatal-infos` | Desktop (Windows 11) | **PASS** | 0 errors, 0 warnings, 1 info (`material.dart` deprecation on Flutter 3.50.3) |
-| `flutter test` (23 unit/DB tests) | Desktop (Windows 11) | **PASS** | Original 8 tests + 6 reconciliation/permission/pagination tests + 9 global watermark safety tests; 100/500/1k desktop DB benchmarks |
-| Debug APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `96.69 MB` (post-watermark-fix rebuild, 60.8s; initial build was `78.81 MB`) |
-| R8 Release APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `17.31 MB` (post-watermark-fix rebuild, 58.1s) |
+| `flutter test` (26 unit/DB tests) | Desktop (Windows 11) | **PASS** | Original 8 tests + 6 reconciliation/permission/pagination tests + 9 global watermark safety tests + 3 empty full-scan safety tests; 100/500/1k desktop DB benchmarks |
+| Debug APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `96.69 MB` (post-empty-scan-guard rebuild, 59.5s; initial build was `78.81 MB`) |
+| R8 Release APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `17.31 MB` (post-empty-scan-guard rebuild, 55.5s) |
 | Filtered-scan reconciliation re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix Dart reconciliation rule verified via deterministic unit tests; synthetic device fixtures were already cleaned up |
-| Global watermark safety re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix Dart watermark rule verified via 9 deterministic unit tests (`23/23` total); synthetic device fixtures were already cleaned up |
+| Global watermark safety re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix Dart watermark rule verified via 9 deterministic unit tests; synthetic device fixtures were already cleaned up |
+| Empty full-scan safety guard re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix `EMPTY_SCAN_SAFETY_ABORT` rule verified via 3 deterministic unit tests (`26/26` total); synthetic device fixtures were already cleaned up |
 | 16 KB ZIP & ELF `PT_LOAD` alignment | R8 Release APK | **PASS** | All 6 `.so` files ZIP-aligned (`-P 16`) and `PT_LOAD` `>= 16384` (0x4000) |
 | Runtime permission grant (`READ_MEDIA_AUDIO`) | Pixel 6a (API 37) | **PASS** | Real Android dialog granted |
 | Full MediaStore scan (100 synthetic files) | Pixel 6a (API 37) | **PASS** | `100` discovered/added, `16.79 ms` query, `88 ms` DB write, `189 ms` total |
@@ -287,11 +288,38 @@ In `lib/services/library_benchmark_service.dart` (`scanMediaStore()`), `scanStat
 
 ### Open Production Follow-Ups (explicitly not solved in this task)
 1. Restore `isActive = true` and `availabilityStatus = 'available'` when a previously missing track reappears unchanged.
-2. Add an empty-cursor circuit breaker so an unexpectedly empty MediaStore result cannot wipe a library.
+2. Add a broader sudden-drop circuit breaker (e.g., partial-loss threshold beyond the 0-item `EMPTY_SCAN_SAFETY_ABORT` guard added in Section 11).
 3. Normalize MediaStore `"<unknown>"` metadata values to `null`.
 4. Batch SHA-256 database and IPC updates.
 5. Consider ABI filters or per-ABI splits to omit unused native libraries.
 6. Remember SHA-256 verifies byte identity, not audio decodability.
 7. Handle API 26–32 pagination and `RELATIVE_PATH` limitations.
 8. Escape SQL wildcard characters (`%`, `_`) in folder-prefix queries.
-9. Investigate `null` MediaStore cursor behavior.
+9. Investigate `null` MediaStore cursor behavior in native Kotlin (`MainActivity.kt`).
+
+---
+
+## 11. Follow-Up Fix: Empty Full-Scan Safety Guard (`EMPTY_SCAN_SAFETY_ABORT`)
+
+### Original Defect (identified reviewing `6fd58a6`)
+Although `6fd58a6` prevented an empty full-unfiltered scan from resetting `scanState.lastMaxDateModifiedSec`, `scanMediaStore()` still allowed `canReconcileMissing` to become `true` when `allItems.isEmpty`, which could mark every previously indexed active track `missing` if MediaStore unexpectedly returned an empty or `null` cursor.
+
+### Implemented Rule
+At the start of `db.transaction(...)` (before any inserts, updates, reconciliation, or `scanState` writes):
+- If `reconciliationScope == ScanReconciliationScope.fullUnfiltered && allItems.isEmpty && activeRefCount > 0`, throw `StateError('EMPTY_SCAN_SAFETY_ABORT: ...')`.
+  - No tracks marked `missing`, no file references deactivated, watermark unchanged, `lastScanId`/`lastScanCompletedAtMs` unchanged.
+- If `activeRefCount == 0` (genuinely empty library), the scan completes safely and preserves the existing watermark without resetting or inventing one.
+- Folder-scoped, duration-filtered, incremental, permission-denied, and incomplete-pagination rules remain unchanged.
+
+### Regression Tests Added / Updated (`test/database_and_scan_test.dart`, all `26/26` PASS)
+1. `unexpected empty full scan aborts with EMPTY_SCAN_SAFETY_ABORT and preserves state` — 3 active tracks, watermark `500`, sentinel `lastScanId`/`lastScanCompletedAtMs` all preserved unchanged.
+2. `legitimately empty library completes safely and preserves existing watermark` — 0 active refs completes cleanly (`discovered: 0`, `missing_marked: 0`, `watermark_advanced: false`, watermark `250` preserved).
+3. `existing tracks survive simulated empty/null MediaStore cursor` — 2 active tracks remain `available`/`isActive: true`, watermark `240` preserved.
+4. Updated existing test `watermark never moves backwards or resets on empty library` so the empty rescan while 1 active reference exists asserts `EMPTY_SCAN_SAFETY_ABORT` and keeps watermark `500`.
+
+### Updated Desktop Validation Benchmarks (distinct from original Pixel 6a runs)
+- `DESKTOP_DB_BENCH_100`: insert `70 ms`, select `3 ms`, indexed SHA-256 `1 ms`, update `2 ms`, cascade delete `3 ms`
+- `DESKTOP_DB_BENCH_500`: insert `139 ms`, select `11 ms`, indexed SHA-256 `2 ms`, update `2 ms`, cascade delete `8 ms`
+- `DESKTOP_DB_BENCH_1000`: insert `151 ms`, select `10 ms`, indexed SHA-256 `0 ms`, update `4 ms`, cascade delete `15 ms`
+
+*(Native `null` MediaStore cursor handling in `MainActivity.kt` remains an open follow-up; the Dart guard protects the reconciliation layer even before that native change.)*

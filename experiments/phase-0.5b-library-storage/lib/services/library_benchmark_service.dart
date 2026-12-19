@@ -107,6 +107,15 @@ class LibraryBenchmarkService {
 
     await db.transaction(() async {
       final existingRefs = await db.select(db.fileReferences).get();
+      final activeRefCount = existingRefs.where((r) => r.isActive).length;
+      if (reconciliationScope == ScanReconciliationScope.fullUnfiltered &&
+          allItems.isEmpty &&
+          activeRefCount > 0) {
+        throw StateError(
+          'EMPTY_SCAN_SAFETY_ABORT: full unfiltered scan returned 0 items '
+          'while $activeRefCount active file reference(s) exist',
+        );
+      }
       final byUri = {for (final r in existingRefs) r.uri: r};
       final seenUris = <String>{};
 

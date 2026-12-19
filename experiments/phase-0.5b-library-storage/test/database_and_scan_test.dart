@@ -878,10 +878,139 @@ void main() {
         expect(await readWatermark(db), 500);
 
         fake.items = [];
-        final emptyRes = await svc.scanMediaStore(incremental: false);
-        expect(emptyRes['discovered'], 0);
-        expect(emptyRes['watermark_advanced'], isFalse);
+        await expectLater(
+          svc.scanMediaStore(incremental: false),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('EMPTY_SCAN_SAFETY_ABORT'),
+            ),
+          ),
+        );
         expect(await readWatermark(db), 500);
+        final remainingTracks = await db.select(db.tracks).get();
+        expect(remainingTracks.single.availabilityStatus, 'available');
+
+        await db.close();
+      },
+    );
+
+    test(
+      'unexpected empty full scan aborts with EMPTY_SCAN_SAFETY_ABORT and preserves state',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(id: 1, title: 'Keep 1', modifiedSec: 100),
+            _audioItem(id: 2, title: 'Keep 2', modifiedSec: 200),
+            _audioItem(id: 3, title: 'Keep 3', modifiedSec: 300),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+
+        await svc.scanMediaStore(incremental: false);
+        await db
+            .into(db.scanState)
+            .insertOnConflictUpdate(
+              ScanStateCompanion.insert(
+                id: const Value(1),
+                lastScanId: const Value('scan_sentinel'),
+                lastScanCompletedAtMs: const Value(123456),
+                lastMaxDateModifiedSec: const Value(500),
+                totalTracksIndexed: const Value(3),
+              ),
+            );
+
+        // MediaStore returns an empty completed result unexpectedly.
+        fake.items = [];
+        await expectLater(
+          svc.scanMediaStore(incremental: false),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('EMPTY_SCAN_SAFETY_ABORT'),
+            ),
+          ),
+        );
+
+        final tracks = await db.select(db.tracks).get();
+        expect(tracks, hasLength(3));
+        expect(
+          tracks.every((t) => t.availabilityStatus == 'available'),
+          isTrue,
+        );
+        final refs = await db.select(db.fileReferences).get();
+        expect(refs, hasLength(3));
+        expect(refs.every((r) => r.isActive), isTrue);
+
+        final stateAfter = await (db.select(
+          db.scanState,
+        )..where((s) => s.id.equals(1))).getSingle();
+        expect(stateAfter.lastMaxDateModifiedSec, 500);
+        expect(stateAfter.lastScanId, 'scan_sentinel');
+        expect(stateAfter.lastScanCompletedAtMs, 123456);
+
+        await db.close();
+      },
+    );
+
+    test(
+      'legitimately empty library completes safely and preserves existing watermark',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()..items = [];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+        await seedWatermark(db, 250);
+
+        final res = await svc.scanMediaStore(incremental: false);
+        expect(res['reconciliation_scope'], 'fullUnfiltered');
+        expect(res['discovered'], 0);
+        expect(res['missing_marked'], 0);
+        expect(res['watermark_advanced'], isFalse);
+        expect(await readWatermark(db), 250);
+        expect(await db.select(db.tracks).get(), isEmpty);
+        expect(await db.select(db.fileReferences).get(), isEmpty);
+
+        await db.close();
+      },
+    );
+
+    test(
+      'existing tracks survive simulated empty/null MediaStore cursor',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(id: 1, title: 'Track A', modifiedSec: 120),
+            _audioItem(id: 2, title: 'Track B', modifiedSec: 240),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+        await svc.scanMediaStore(incremental: false);
+
+        // Native null cursor currently surfaces as an empty page with hasMore=false.
+        fake.items = [];
+        await expectLater(
+          svc.scanMediaStore(incremental: false),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('EMPTY_SCAN_SAFETY_ABORT'),
+            ),
+          ),
+        );
+
+        final tracks = await db.select(db.tracks).get();
+        expect(tracks, hasLength(2));
+        expect(
+          tracks.every((t) => t.availabilityStatus == 'available'),
+          isTrue,
+        );
+        final refs = await db.select(db.fileReferences).get();
+        expect(refs, hasLength(2));
+        expect(refs.every((r) => r.isActive), isTrue);
+        expect(await readWatermark(db), 240);
 
         await db.close();
       },
