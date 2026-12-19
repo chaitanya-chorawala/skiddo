@@ -5,6 +5,21 @@ import 'package:drift/drift.dart';
 import '../db/poc_database.dart';
 import '../platform/mediastore_client.dart';
 
+/// Explicit reconciliation policy derived from a scan's discovery scope.
+enum ScanReconciliationScope {
+  /// Complete scan with no folder or duration filter: reconcile all active tracks.
+  fullUnfiltered,
+
+  /// Complete scan scoped to a folder prefix with no duration filter.
+  fullFolderScoped,
+
+  /// Scan excluded tracks via minDurationMs > 0: do not mark absent tracks missing.
+  durationFiltered,
+
+  /// Incremental scan (DATE_MODIFIED >= watermark): do not mark absent tracks missing.
+  incremental,
+}
+
 /// Benchmark & reconciliation logic shared between device PoC and unit tests.
 class LibraryBenchmarkService {
   LibraryBenchmarkService({required this.db, required this.client});
@@ -30,15 +45,30 @@ class LibraryBenchmarkService {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final scanId = 'scan_$nowMs';
 
-    final state = await (db.select(db.scanState)
-          ..where((s) => s.id.equals(1)))
-        .getSingleOrNull();
+    final state = await (db.select(
+      db.scanState,
+    )..where((s) => s.id.equals(1))).getSingleOrNull();
     final sinceSec = incremental ? (state?.lastMaxDateModifiedSec ?? 0) : 0;
+    final trimmedPrefix = relativePathPrefix?.trim();
+    final hasFolderScope = trimmedPrefix != null && trimmedPrefix.isNotEmpty;
+    final hasDurationFilter = minDurationMs > 0;
+
+    final ScanReconciliationScope reconciliationScope;
+    if (incremental) {
+      reconciliationScope = ScanReconciliationScope.incremental;
+    } else if (hasDurationFilter) {
+      reconciliationScope = ScanReconciliationScope.durationFiltered;
+    } else if (hasFolderScope) {
+      reconciliationScope = ScanReconciliationScope.fullFolderScoped;
+    } else {
+      reconciliationScope = ScanReconciliationScope.fullUnfiltered;
+    }
 
     final allItems = <MediaStoreAudioItem>[];
     var offset = 0;
     var queryMs = 0.0;
     var queryMode = 'unknown';
+    var scanComplete = false;
 
     while (true) {
       final page = await client.queryAudioPage(
@@ -46,12 +76,20 @@ class LibraryBenchmarkService {
         limit: pageSize,
         sinceDateModifiedSec: sinceSec,
         minDurationMs: minDurationMs,
-        relativePathPrefix: relativePathPrefix,
+        relativePathPrefix: hasFolderScope ? trimmedPrefix : null,
       );
       queryMs += page.elapsedMs;
       queryMode = page.queryMode;
+      if (page.items.isEmpty && page.hasMore) {
+        throw StateError(
+          'INCOMPLETE_SCAN: pagination returned an empty page while hasMore=true',
+        );
+      }
       allItems.addAll(page.items);
-      if (!page.hasMore || page.items.isEmpty) break;
+      if (!page.hasMore) {
+        scanComplete = true;
+        break;
+      }
       offset += page.items.length;
     }
 
@@ -78,7 +116,9 @@ class LibraryBenchmarkService {
         final existing = byUri[item.uri];
         if (existing == null) {
           final trackId = 'trk_${item.mediaStoreId}_${nowMs}_$added';
-          await db.into(db.tracks).insert(
+          await db
+              .into(db.tracks)
+              .insert(
                 TracksCompanion.insert(
                   id: trackId,
                   title: title,
@@ -94,7 +134,9 @@ class LibraryBenchmarkService {
                   updatedAtMs: nowMs,
                 ),
               );
-          await db.into(db.fileReferences).insert(
+          await db
+              .into(db.fileReferences)
+              .insert(
                 FileReferencesCompanion.insert(
                   id: 'ref_${item.mediaStoreId}',
                   trackId: trackId,
@@ -111,21 +153,25 @@ class LibraryBenchmarkService {
           added++;
         } else if (existing.fileSizeBytes != item.sizeBytes ||
             existing.dateModifiedSec != item.dateModifiedSec) {
-          await (db.update(db.tracks)..where((t) => t.id.equals(existing.trackId)))
-              .write(
+          await (db.update(
+            db.tracks,
+          )..where((t) => t.id.equals(existing.trackId))).write(
             TracksCompanion(
               title: Value(title),
               artist: Value(item.artist),
               album: Value(item.album),
               durationMs: Value(item.durationMs),
-              normalizedCandidateKey: Value(buildCandidateKey(title, item.artist)),
+              normalizedCandidateKey: Value(
+                buildCandidateKey(title, item.artist),
+              ),
               availabilityStatus: const Value('available'),
               hashStatus: const Value('pending'),
               updatedAtMs: Value(nowMs),
             ),
           );
-          await (db.update(db.fileReferences)..where((r) => r.id.equals(existing.id)))
-              .write(
+          await (db.update(
+            db.fileReferences,
+          )..where((r) => r.id.equals(existing.id))).write(
             FileReferencesCompanion(
               fileSizeBytes: Value(item.sizeBytes),
               dateModifiedSec: Value(item.dateModifiedSec),
@@ -135,22 +181,30 @@ class LibraryBenchmarkService {
           );
           updated++;
         } else {
-          await (db.update(db.fileReferences)..where((r) => r.id.equals(existing.id)))
+          await (db.update(db.fileReferences)
+                ..where((r) => r.id.equals(existing.id)))
               .write(FileReferencesCompanion(lastSeenScanId: Value(scanId)));
           unchanged++;
         }
       }
 
-      if (!incremental) {
+      final canReconcileMissing =
+          scanComplete &&
+          (reconciliationScope == ScanReconciliationScope.fullUnfiltered ||
+              reconciliationScope == ScanReconciliationScope.fullFolderScoped);
+
+      if (canReconcileMissing) {
         for (final ref in existingRefs) {
-          final inScope = relativePathPrefix == null ||
-              relativePathPrefix.isEmpty ||
-              (ref.relativePath?.startsWith(relativePathPrefix) ?? false);
+          final inScope =
+              reconciliationScope == ScanReconciliationScope.fullUnfiltered ||
+              (ref.relativePath?.startsWith(trimmedPrefix!) ?? false);
           if (inScope && ref.isActive && !seenUris.contains(ref.uri)) {
-            await (db.update(db.fileReferences)..where((r) => r.id.equals(ref.id)))
+            await (db.update(db.fileReferences)
+                  ..where((r) => r.id.equals(ref.id)))
                 .write(const FileReferencesCompanion(isActive: Value(false)));
-            await (db.update(db.tracks)..where((t) => t.id.equals(ref.trackId)))
-                .write(
+            await (db.update(
+              db.tracks,
+            )..where((t) => t.id.equals(ref.trackId))).write(
               TracksCompanion(
                 availabilityStatus: const Value('missing'),
                 updatedAtMs: Value(nowMs),
@@ -162,12 +216,16 @@ class LibraryBenchmarkService {
       }
 
       final totalCount = await db.tracks.count().getSingle();
-      await db.into(db.scanState).insertOnConflictUpdate(
+      await db
+          .into(db.scanState)
+          .insertOnConflictUpdate(
             ScanStateCompanion.insert(
               id: const Value(1),
               lastScanId: Value(scanId),
               lastScanStartedAtMs: Value(nowMs),
-              lastScanCompletedAtMs: Value(DateTime.now().millisecondsSinceEpoch),
+              lastScanCompletedAtMs: Value(
+                DateTime.now().millisecondsSinceEpoch,
+              ),
               lastMaxDateModifiedSec: Value(maxModSec),
               totalTracksIndexed: Value(totalCount),
             ),
@@ -178,6 +236,7 @@ class LibraryBenchmarkService {
 
     return {
       'mode': incremental ? 'incremental' : 'full',
+      'reconciliation_scope': reconciliationScope.name,
       'query_mode': queryMode,
       'discovered': allItems.length,
       'added': added,
@@ -193,9 +252,9 @@ class LibraryBenchmarkService {
 
   /// Streams full-file SHA-256 across all indexed active file references.
   Future<Map<String, Object?>> hashAllIndexedTracks() async {
-    final refs = await (db.select(db.fileReferences)
-          ..where((r) => r.isActive.equals(true)))
-        .get();
+    final refs = await (db.select(
+      db.fileReferences,
+    )..where((r) => r.isActive.equals(true))).get();
     final perm = await client.getPermissionStatus();
     if (!perm.granted) {
       throw StateError(
@@ -223,8 +282,9 @@ class LibraryBenchmarkService {
         bucket['bytes'] = (bucket['bytes'] ?? 0) + res.bytesRead;
         bucket['ms'] = (bucket['ms'] ?? 0.0) + res.elapsedMs;
 
-        await (db.update(db.tracks)..where((t) => t.id.equals(ref.trackId)))
-            .write(
+        await (db.update(
+          db.tracks,
+        )..where((t) => t.id.equals(ref.trackId))).write(
           TracksCompanion(
             hashStatus: const Value('verified'),
             contentSha256: Value(res.sha256),
@@ -234,8 +294,9 @@ class LibraryBenchmarkService {
         );
       } else {
         failed++;
-        await (db.update(db.tracks)..where((t) => t.id.equals(ref.trackId)))
-            .write(
+        await (db.update(
+          db.tracks,
+        )..where((t) => t.id.equals(ref.trackId))).write(
           TracksCompanion(
             hashStatus: const Value('error'),
             hashError: Value(res.error),
@@ -255,11 +316,14 @@ class LibraryBenchmarkService {
       if (t.contentSha256 != null) {
         bySha[t.contentSha256!] = (bySha[t.contentSha256!] ?? 0) + 1;
       }
-      byCandidate.putIfAbsent(t.normalizedCandidateKey, () => <String?>{}).add(t.contentSha256);
+      byCandidate
+          .putIfAbsent(t.normalizedCandidateKey, () => <String?>{})
+          .add(t.contentSha256);
     }
     final exactDupGroups = bySha.values.where((c) => c > 1).length;
-    final falseMetaCollisions =
-        byCandidate.values.where((shas) => shas.whereType<String>().toSet().length > 1).length;
+    final falseMetaCollisions = byCandidate.values
+        .where((shas) => shas.whereType<String>().toSet().length > 1)
+        .length;
 
     final mb = totalBytes / (1024 * 1024);
     final sec = totalSw.elapsedMilliseconds / 1000.0;
@@ -269,7 +333,9 @@ class LibraryBenchmarkService {
       'total_bytes': totalBytes,
       'total_mb': double.parse(mb.toStringAsFixed(2)),
       'elapsed_ms': totalSw.elapsedMilliseconds,
-      'throughput_mb_s': sec > 0 ? double.parse((mb / sec).toStringAsFixed(2)) : 0.0,
+      'throughput_mb_s': sec > 0
+          ? double.parse((mb / sec).toStringAsFixed(2))
+          : 0.0,
       'exact_sha256_duplicate_groups': exactDupGroups,
       'metadata_collision_different_audio_groups': falseMetaCollisions,
       'by_mime': perMime,
@@ -295,7 +361,9 @@ class LibraryBenchmarkService {
             album: Value('Album ${i % 15}'),
             durationMs: Value(180000 + (i % 60) * 1000),
             normalizedCandidateKey: 'track $i|artist ${i % 40}',
-            contentSha256: Value('sha_${i % (count ~/ 2 + 1)}'.padRight(64, '0')),
+            contentSha256: Value(
+              'sha_${i % (count ~/ 2 + 1)}'.padRight(64, '0'),
+            ),
             hashStatus: const Value('verified'),
             createdAtMs: nowMs,
             updatedAtMs: nowMs,
@@ -305,7 +373,8 @@ class LibraryBenchmarkService {
           FileReferencesCompanion.insert(
             id: '${prefix}_r_$i',
             trackId: tid,
-            uri: 'content://media/external/audio/media/${100000 + nowMs % 10000 + i}',
+            uri:
+                'content://media/external/audio/media/${100000 + nowMs % 10000 + i}',
             mimeType: const Value('audio/mpeg'),
             fileSizeBytes: Value(4500000 + i * 1024),
             dateModifiedSec: Value((nowMs ~/ 1000) - i),
@@ -322,14 +391,15 @@ class LibraryBenchmarkService {
     queryAllSw.stop();
 
     final idxLookupSw = Stopwatch()..start();
-    final dupMatches = await (db.select(db.tracks)
-          ..where((t) => t.contentSha256.equals('sha_1'.padRight(64, '0'))))
-        .get();
+    final dupMatches = await (db.select(
+      db.tracks,
+    )..where((t) => t.contentSha256.equals('sha_1'.padRight(64, '0')))).get();
     idxLookupSw.stop();
 
     final updateSw = Stopwatch()..start();
-    await (db.update(db.tracks)..where((t) => t.id.like('$prefix%')))
-        .write(const TracksCompanion(availabilityStatus: Value('available')));
+    await (db.update(db.tracks)..where((t) => t.id.like('$prefix%'))).write(
+      const TracksCompanion(availabilityStatus: Value('available')),
+    );
     updateSw.stop();
 
     final deleteSw = Stopwatch()..start();

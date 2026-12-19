@@ -41,9 +41,10 @@
 | Check / Test | Environment | Status | Key Result |
 |---|---|---|---|
 | `flutter analyze --no-fatal-infos` | Desktop (Windows 11) | **PASS** | 0 errors, 0 warnings, 1 info (`material.dart` deprecation on Flutter 3.50.3) |
-| `flutter test` (9 unit/DB tests) | Desktop (Windows 11) | **PASS** | v2 schema/pragmas, v1→v2 migration, UNIQUE URI + FK cascade, mid-tx rollback + reopen, reconciliation, permission-denied guard, 100/500/1k benchmarks |
-| Debug APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `78.81 MB` (initial validated build, 228.3s) |
-| R8 Release APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `17.31 MB` (final build w/ permission guard, 162.6s) |
+| `flutter test` (14 unit/DB tests) | Desktop (Windows 11) | **PASS** | Original 8 tests + 6 reconciliation/permission/pagination regression tests; 100/500/1k desktop DB benchmarks |
+| Debug APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `96.69 MB` (post-fix rebuild, 75.6s; initial build was `78.81 MB`) |
+| R8 Release APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `17.31 MB` (post-fix rebuild, 63.4s) |
+| Filtered-scan reconciliation re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix Dart reconciliation rule verified via deterministic unit tests (`14/14`); synthetic device fixtures were already cleaned up |
 | 16 KB ZIP & ELF `PT_LOAD` alignment | R8 Release APK | **PASS** | All 6 `.so` files ZIP-aligned (`-P 16`) and `PT_LOAD` `>= 16384` (0x4000) |
 | Runtime permission grant (`READ_MEDIA_AUDIO`) | Pixel 6a (API 37) | **PASS** | Real Android dialog granted |
 | Full MediaStore scan (100 synthetic files) | Pixel 6a (API 37) | **PASS** | `100` discovered/added, `16.79 ms` query, `88 ms` DB write, `189 ms` total |
@@ -205,3 +206,44 @@ Metadata keys and `(size, mtime)` checks are **fast change/candidate heuristics 
 6. **Flutter 3.50.3 lint note:** `package:flutter/material.dart` emits a deprecation info pointing to `package:material_ui/material_ui.dart`; tracked as an informational lint only.
 7. **Unrelated ABI binaries:** Add `abiFilters` / per-ABI splits for release publishing so `jni`'s `armeabi-v7a` and `x86_64` `libdartjni.so` binaries are not unnecessarily bundled in arm64 APKs.
 8. **iOS note:** Out of scope for Phase 0.5b; iOS uses security-scoped bookmarks / sandboxed imports rather than MediaStore.
+9. **Read-only `MainActivity.kt` observations (not changed in this task):**
+   - Below API 29 (`Build.VERSION_CODES.Q`), `RELATIVE_PATH` does not exist, so `relativePathPrefix` is ignored by the native query on API 26–28.
+   - `RELATIVE_PATH LIKE "$relativePathPrefix%"` does not escape SQL wildcard characters (`%`, `_`).
+   - A `null` cursor returned by `contentResolver.query(...)` currently falls through as an empty page rather than throwing a query error.
+
+*(Items 1–4 and 7 remain open production follow-ups — they were not silently resolved by the reconciliation bug fix below.)*
+
+---
+
+## 9. Follow-Up Fix: Filter-Aware Reconciliation & Incomplete Pagination Guard
+
+### Original Defect (identified reviewing `ef3324a`)
+In `lib/services/library_benchmark_service.dart` (`scanMediaStore()`):
+1. A full scan with `minDurationMs > 0` still ran missing-track reconciliation across every previously indexed track in scope, so valid shorter tracks excluded by the duration filter could be falsely marked `missing`.
+2. The pagination loop broke on `!page.hasMore || page.items.isEmpty`, allowing a truncated pagination sequence (`hasMore == true` with an empty page) to proceed into destructive missing-track reconciliation.
+
+### Implemented Correction
+Added explicit `ScanReconciliationScope` (`fullUnfiltered`, `fullFolderScoped`, `durationFiltered`, `incremental`) and a `scanComplete` guard:
+- `incremental` scans never mark absent tracks `missing`.
+- `durationFiltered` scans (`minDurationMs > 0`) never mark absent tracks `missing`.
+- `fullFolderScoped` scans (non-empty trimmed `relativePathPrefix`, `minDurationMs <= 0`) reconcile only active tracks whose `relativePath` starts with that prefix.
+- `fullUnfiltered` scans (no folder prefix, `minDurationMs <= 0`) reconcile all active tracks.
+- If `page.items.isEmpty && page.hasMore`, `scanMediaStore()` throws `StateError('INCOMPLETE_SCAN: ...')` before the database transaction (no partial updates, watermark advance, or missing-track reconciliation).
+- Permission-denied scans still abort before querying via both Dart and native Kotlin pre-flight checks.
+- Returned result map now includes `'reconciliation_scope'`.
+
+### Regression Tests Added / Verified (`test/database_and_scan_test.dart`)
+All 14 tests passed deterministically without a physical device (including the 6 targeted cases below):
+1. `duration-filtered full scan does not mark excluded short tracks missing` (`minDurationMs: 30000` leaves 15s track `available`, updates 45s track, `missing_marked: 0`).
+2. `unfiltered full scan marks genuinely absent track missing` (`fullUnfiltered`, `missing_marked: 1`).
+3. `folder-scoped full scan reconciles only within scanned folder` (`Music/FolderA/` absent track marked `missing`; `Music/FolderB/` stays `available`).
+4. `incremental scan never marks absent tracks missing` (`incremental`, `missing_marked: 0`).
+5. `aborts full scan without marking tracks missing when permission is denied` (verifies `PERMISSION_DENIED`, tracks stay `available`, `scanState` watermark/count unchanged).
+6. `failed or incomplete paginated scan performs no destructive reconciliation` (Case A: page-2 query error; Case B: empty page with `hasMore: true` → `INCOMPLETE_SCAN`; all tracks/refs remain `available`/`isActive: true`).
+
+### Updated Desktop Validation Benchmarks (distinct from original Pixel 6a runs above)
+- `DESKTOP_DB_BENCH_100`: insert `121 ms`, select `5 ms`, indexed SHA-256 `1 ms`, update `4 ms`, cascade delete `4 ms`
+- `DESKTOP_DB_BENCH_500`: insert `143 ms`, select `10 ms`, indexed SHA-256 `0 ms`, update `2 ms`, cascade delete `9 ms`
+- `DESKTOP_DB_BENCH_1000`: insert `150 ms`, select `13 ms`, indexed SHA-256 `0 ms`, update `4 ms`, cascade delete `16 ms`
+
+All original Pixel 6a (Android 17, API 37) benchmark numbers in Sections 3–6 remain unchanged and valid.

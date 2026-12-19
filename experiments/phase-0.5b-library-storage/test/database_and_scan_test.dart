@@ -13,6 +13,14 @@ class _FakeMediaStoreClient extends MediaStoreClient {
   List<MediaStoreAudioItem> items = [];
   Map<String, Sha256Result> hashes = {};
   bool permissionGranted = true;
+  Object? queryError;
+  int? failOnPageIndex;
+  int? emptyIncompleteOnPageIndex;
+  int _queryCallCount = 0;
+
+  void resetQueryCounters() {
+    _queryCallCount = 0;
+  }
 
   @override
   Future<MediaPermissionStatus> getPermissionStatus() async {
@@ -33,11 +41,30 @@ class _FakeMediaStoreClient extends MediaStoreClient {
     int minDurationMs = 0,
     String? relativePathPrefix,
   }) async {
+    final pageIndex = _queryCallCount++;
+    if (queryError != null &&
+        (failOnPageIndex == null || failOnPageIndex == pageIndex)) {
+      throw queryError!;
+    }
+    if (emptyIncompleteOnPageIndex == pageIndex) {
+      return const MediaStorePageResult(
+        items: [],
+        hasMore: true,
+        elapsedMs: 1.0,
+        queryMode: 'fake_in_memory',
+      );
+    }
     final filtered = items.where((i) {
-      if (sinceDateModifiedSec > 0 && i.dateModifiedSec < sinceDateModifiedSec) {
+      if (sinceDateModifiedSec > 0 &&
+          i.dateModifiedSec < sinceDateModifiedSec) {
         return false;
       }
       if (minDurationMs > 0 && i.durationMs < minDurationMs) return false;
+      if (relativePathPrefix != null &&
+          relativePathPrefix.isNotEmpty &&
+          !(i.relativePath?.startsWith(relativePathPrefix) ?? false)) {
+        return false;
+      }
       return true;
     }).toList();
     final slice = filtered.skip(offset).take(limit).toList();
@@ -68,24 +95,24 @@ MediaStoreAudioItem _audioItem({
   int size = 102400,
   int modifiedSec = 1000,
   int durationMs = 15000,
-}) =>
-    MediaStoreAudioItem(
-      mediaStoreId: id,
-      uri: 'content://media/external/audio/media/$id',
-      title: title,
-      artist: artist,
-      album: 'Test Album',
-      albumId: 1,
-      durationMs: durationMs,
-      mimeType: 'audio/mpeg',
-      sizeBytes: size,
-      dateModifiedSec: modifiedSec,
-      trackNumber: id,
-      year: 2026,
-      isMusic: true,
-      displayName: '$title.mp3',
-      relativePath: 'Music/Test/',
-    );
+  String relativePath = 'Music/Test/',
+}) => MediaStoreAudioItem(
+  mediaStoreId: id,
+  uri: 'content://media/external/audio/media/$id',
+  title: title,
+  artist: artist,
+  album: 'Test Album',
+  albumId: 1,
+  durationMs: durationMs,
+  mimeType: 'audio/mpeg',
+  sizeBytes: size,
+  dateModifiedSec: modifiedSec,
+  trackNumber: id,
+  year: 2026,
+  isMusic: true,
+  displayName: '$title.mp3',
+  relativePath: relativePath,
+);
 
 void main() {
   group('PocDatabase integrity, constraints, and migration', () {
@@ -159,8 +186,9 @@ void main() {
         expect(migrated.title, 'Old Song');
         expect(migrated.hashError, isNull);
 
-        await (db.update(db.tracks)..where((t) => t.id.equals('trk_v1')))
-            .write(const TracksCompanion(hashError: Value('test_err')));
+        await (db.update(db.tracks)..where((t) => t.id.equals('trk_v1'))).write(
+          const TracksCompanion(hashError: Value('test_err')),
+        );
         final updated = await db.select(db.tracks).getSingle();
         expect(updated.hashError, 'test_err');
         final pragmas = await db.inspectPragmas();
@@ -173,7 +201,9 @@ void main() {
 
     test('enforces UNIQUE URI and cascades delete from tracks', () async {
       final db = PocDatabase(NativeDatabase.memory());
-      await db.into(db.tracks).insert(
+      await db
+          .into(db.tracks)
+          .insert(
             TracksCompanion.insert(
               id: 't1',
               title: 'Song 1',
@@ -182,7 +212,9 @@ void main() {
               updatedAtMs: 1,
             ),
           );
-      await db.into(db.fileReferences).insert(
+      await db
+          .into(db.fileReferences)
+          .insert(
             FileReferencesCompanion.insert(
               id: 'r1',
               trackId: 't1',
@@ -190,7 +222,9 @@ void main() {
             ),
           );
       expect(
-        () => db.into(db.fileReferences).insert(
+        () => db
+            .into(db.fileReferences)
+            .insert(
               FileReferencesCompanion.insert(
                 id: 'r2',
                 trackId: 't1',
@@ -204,131 +238,426 @@ void main() {
       await db.close();
     });
 
-    test('rolls back interrupted transaction and preserves integrity after reopen',
-        () async {
-      final tmp = await Directory.systemTemp.createTemp('skiddo_05b_tx_');
-      try {
-        final dbFile = File(p.join(tmp.path, 'tx.sqlite'));
-        final db1 = PocDatabase(NativeDatabase(dbFile));
-        await db1.into(db1.tracks).insert(
-              TracksCompanion.insert(
-                id: 'committed_1',
-                title: 'Committed',
-                normalizedCandidateKey: 'committed|',
-                createdAtMs: 1,
-                updatedAtMs: 1,
-              ),
-            );
-
+    test(
+      'rolls back interrupted transaction and preserves integrity after reopen',
+      () async {
+        final tmp = await Directory.systemTemp.createTemp('skiddo_05b_tx_');
         try {
-          await db1.transaction(() async {
-            await db1.into(db1.tracks).insert(
-                  TracksCompanion.insert(
-                    id: 'partial_2',
-                    title: 'Should Roll Back',
-                    normalizedCandidateKey: 'should roll back|',
-                    createdAtMs: 2,
-                    updatedAtMs: 2,
-                  ),
-                );
-            throw StateError('Simulated crash mid-write');
-          });
-        } catch (_) {}
-        await db1.close();
+          final dbFile = File(p.join(tmp.path, 'tx.sqlite'));
+          final db1 = PocDatabase(NativeDatabase(dbFile));
+          await db1
+              .into(db1.tracks)
+              .insert(
+                TracksCompanion.insert(
+                  id: 'committed_1',
+                  title: 'Committed',
+                  normalizedCandidateKey: 'committed|',
+                  createdAtMs: 1,
+                  updatedAtMs: 1,
+                ),
+              );
 
-        // Simulate app restart.
-        final db2 = PocDatabase(NativeDatabase(dbFile));
-        final rows = await db2.select(db2.tracks).get();
-        expect(rows.map((r) => r.id).toList(), ['committed_1']);
-        final pragmas = await db2.inspectPragmas();
-        expect(pragmas['integrity_check'], 'ok');
-        await db2.close();
-      } finally {
-        await tmp.delete(recursive: true);
-      }
-    });
+          try {
+            await db1.transaction(() async {
+              await db1
+                  .into(db1.tracks)
+                  .insert(
+                    TracksCompanion.insert(
+                      id: 'partial_2',
+                      title: 'Should Roll Back',
+                      normalizedCandidateKey: 'should roll back|',
+                      createdAtMs: 2,
+                      updatedAtMs: 2,
+                    ),
+                  );
+              throw StateError('Simulated crash mid-write');
+            });
+          } catch (_) {}
+          await db1.close();
+
+          // Simulate app restart.
+          final db2 = PocDatabase(NativeDatabase(dbFile));
+          final rows = await db2.select(db2.tracks).get();
+          expect(rows.map((r) => r.id).toList(), ['committed_1']);
+          final pragmas = await db2.inspectPragmas();
+          expect(pragmas['integrity_check'], 'ok');
+          await db2.close();
+        } finally {
+          await tmp.delete(recursive: true);
+        }
+      },
+    );
   });
 
   group('Reconciliation, duplicates, and false metadata collisions', () {
-    test('handles full scan, incremental scan, modify, delete, and SHA-256 identity',
-        () async {
+    test(
+      'handles full scan, incremental scan, modify, delete, and SHA-256 identity',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(id: 1, title: 'Song A', modifiedSec: 100),
+            _audioItem(
+              id: 2,
+              title: 'Song A',
+              modifiedSec: 101,
+            ), // same metadata, diff bytes!
+            _audioItem(
+              id: 3,
+              title: 'Song A Copy',
+              modifiedSec: 102,
+            ), // diff name, same bytes as #1!
+          ]
+          ..hashes = {
+            'content://media/external/audio/media/1': const Sha256Result(
+              sha256: 'aaa111',
+              bytesRead: 100,
+              elapsedMs: 1,
+            ),
+            'content://media/external/audio/media/2': const Sha256Result(
+              sha256: 'bbb222',
+              bytesRead: 100,
+              elapsedMs: 1,
+            ),
+            'content://media/external/audio/media/3': const Sha256Result(
+              sha256: 'aaa111',
+              bytesRead: 100,
+              elapsedMs: 1,
+            ),
+          };
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+
+        final full = await svc.scanMediaStore(incremental: false);
+        expect(full['added'], 3);
+
+        final hashRes = await svc.hashAllIndexedTracks();
+        expect(hashRes['hashed'], 3);
+        expect(hashRes['exact_sha256_duplicate_groups'], 1); // #1 and #3
+        expect(
+          hashRes['metadata_collision_different_audio_groups'],
+          1,
+        ); // #1 and #2
+
+        // Incremental unchanged -> 0 added, 0 updated.
+        final incr = await svc.scanMediaStore(incremental: true);
+        expect(incr['added'], 0);
+        expect(incr['updated'], 0);
+
+        // Modify #1 and delete #3 -> full scan detects 1 updated, 1 missing.
+        fake.items = [
+          _audioItem(
+            id: 1,
+            title: 'Song A (Edited)',
+            size: 204800,
+            modifiedSec: 200,
+          ),
+          _audioItem(id: 2, title: 'Song A', modifiedSec: 101),
+        ];
+        final rescan = await svc.scanMediaStore(incremental: false);
+        expect(rescan['updated'], 1);
+        expect(rescan['missing_marked'], 1);
+
+        await db.close();
+      },
+    );
+
+    test(
+      'aborts full scan without marking tracks missing when permission is denied',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(
+              id: 1,
+              title: 'Keep Me',
+              artist: 'Artist A',
+              modifiedSec: 100,
+            ),
+            _audioItem(
+              id: 2,
+              title: 'Keep Me Too',
+              artist: 'Artist B',
+              modifiedSec: 101,
+            ),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+
+        final initial = await svc.scanMediaStore(incremental: false);
+        expect(initial['added'], 2);
+
+        // Simulate Android 13+ silent empty cursor after permission revocation.
+        fake.permissionGranted = false;
+        fake.items = [];
+
+        await expectLater(
+          svc.scanMediaStore(incremental: false),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('PERMISSION_DENIED'),
+            ),
+          ),
+        );
+
+        final tracksAfter = await db.select(db.tracks).get();
+        expect(tracksAfter, hasLength(2));
+        expect(
+          tracksAfter.every((t) => t.availabilityStatus == 'available'),
+          isTrue,
+        );
+
+        final stateAfter = await (db.select(
+          db.scanState,
+        )..where((s) => s.id.equals(1))).getSingle();
+        expect(stateAfter.lastMaxDateModifiedSec, 101);
+        expect(stateAfter.totalTracksIndexed, 2);
+
+        await db.close();
+      },
+    );
+
+    test(
+      'duration-filtered full scan does not mark excluded short tracks missing',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(
+              id: 1,
+              title: 'Short Track',
+              durationMs: 15000,
+              modifiedSec: 100,
+            ),
+            _audioItem(
+              id: 2,
+              title: 'Long Track',
+              durationMs: 45000,
+              modifiedSec: 101,
+            ),
+            _audioItem(
+              id: 3,
+              title: 'Full Track',
+              durationMs: 180000,
+              modifiedSec: 102,
+            ),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+
+        final initial = await svc.scanMediaStore(incremental: false);
+        expect(initial['added'], 3);
+        expect(initial['reconciliation_scope'], 'fullUnfiltered');
+
+        // Update Long Track metadata to verify returned items are still reconciled.
+        fake.items = [
+          _audioItem(
+            id: 1,
+            title: 'Short Track',
+            durationMs: 15000,
+            modifiedSec: 100,
+          ),
+          _audioItem(
+            id: 2,
+            title: 'Long Track (Updated)',
+            durationMs: 45000,
+            size: 204800,
+            modifiedSec: 200,
+          ),
+          _audioItem(
+            id: 3,
+            title: 'Full Track',
+            durationMs: 180000,
+            modifiedSec: 102,
+          ),
+        ];
+
+        final filtered = await svc.scanMediaStore(
+          incremental: false,
+          minDurationMs: 30000,
+        );
+        expect(filtered['reconciliation_scope'], 'durationFiltered');
+        expect(filtered['discovered'], 2);
+        expect(filtered['updated'], 1);
+        expect(filtered['unchanged'], 1);
+        expect(filtered['missing_marked'], 0);
+
+        final tracks = await db.select(db.tracks).get();
+        final byTitle = {for (final t in tracks) t.title: t};
+        expect(byTitle['Short Track']?.availabilityStatus, 'available');
+        expect(
+          byTitle['Long Track (Updated)']?.availabilityStatus,
+          'available',
+        );
+        expect(byTitle['Full Track']?.availabilityStatus, 'available');
+
+        final refs = await db.select(db.fileReferences).get();
+        expect(refs.every((r) => r.isActive), isTrue);
+
+        await db.close();
+      },
+    );
+
+    test('unfiltered full scan marks genuinely absent track missing', () async {
       final db = PocDatabase(NativeDatabase.memory());
       final fake = _FakeMediaStoreClient()
         ..items = [
-          _audioItem(id: 1, title: 'Song A', modifiedSec: 100),
-          _audioItem(id: 2, title: 'Song A', modifiedSec: 101), // same metadata, diff bytes!
-          _audioItem(id: 3, title: 'Song A Copy', modifiedSec: 102), // diff name, same bytes as #1!
-        ]
-        ..hashes = {
-          'content://media/external/audio/media/1':
-              const Sha256Result(sha256: 'aaa111', bytesRead: 100, elapsedMs: 1),
-          'content://media/external/audio/media/2':
-              const Sha256Result(sha256: 'bbb222', bytesRead: 100, elapsedMs: 1),
-          'content://media/external/audio/media/3':
-              const Sha256Result(sha256: 'aaa111', bytesRead: 100, elapsedMs: 1),
-        };
-      final svc = LibraryBenchmarkService(db: db, client: fake);
-
-      final full = await svc.scanMediaStore(incremental: false);
-      expect(full['added'], 3);
-
-      final hashRes = await svc.hashAllIndexedTracks();
-      expect(hashRes['hashed'], 3);
-      expect(hashRes['exact_sha256_duplicate_groups'], 1); // #1 and #3
-      expect(hashRes['metadata_collision_different_audio_groups'], 1); // #1 and #2
-
-      // Incremental unchanged -> 0 added, 0 updated.
-      final incr = await svc.scanMediaStore(incremental: true);
-      expect(incr['added'], 0);
-      expect(incr['updated'], 0);
-
-      // Modify #1 and delete #3 -> full scan detects 1 updated, 1 missing.
-      fake.items = [
-        _audioItem(id: 1, title: 'Song A (Edited)', size: 204800, modifiedSec: 200),
-        _audioItem(id: 2, title: 'Song A', modifiedSec: 101),
-      ];
-      final rescan = await svc.scanMediaStore(incremental: false);
-      expect(rescan['updated'], 1);
-      expect(rescan['missing_marked'], 1);
-
-      await db.close();
-    });
-
-    test('aborts full scan without marking tracks missing when permission is denied',
-        () async {
-      final db = PocDatabase(NativeDatabase.memory());
-      final fake = _FakeMediaStoreClient()
-        ..items = [
-          _audioItem(id: 1, title: 'Keep Me', artist: 'Artist A', modifiedSec: 100),
-          _audioItem(id: 2, title: 'Keep Me Too', artist: 'Artist B', modifiedSec: 101),
+          _audioItem(id: 1, title: 'Present', modifiedSec: 100),
+          _audioItem(id: 2, title: 'Deleted', modifiedSec: 101),
         ];
       final svc = LibraryBenchmarkService(db: db, client: fake);
 
-      final initial = await svc.scanMediaStore(incremental: false);
-      expect(initial['added'], 2);
+      await svc.scanMediaStore(incremental: false);
 
-      // Simulate Android 13+ silent empty cursor after permission revocation.
-      fake.permissionGranted = false;
-      fake.items = [];
+      fake.items = [_audioItem(id: 1, title: 'Present', modifiedSec: 100)];
+      final rescan = await svc.scanMediaStore(incremental: false);
+      expect(rescan['reconciliation_scope'], 'fullUnfiltered');
+      expect(rescan['discovered'], 1);
+      expect(rescan['missing_marked'], 1);
 
-      await expectLater(
-        svc.scanMediaStore(incremental: false),
-        throwsA(isA<StateError>().having(
-          (e) => e.message,
-          'message',
-          contains('PERMISSION_DENIED'),
-        )),
-      );
-
-      final tracksAfter = await db.select(db.tracks).get();
-      expect(tracksAfter, hasLength(2));
-      expect(
-        tracksAfter.every((t) => t.availabilityStatus == 'available'),
-        isTrue,
-      );
+      final tracks = await db.select(db.tracks).get();
+      final byTitle = {for (final t in tracks) t.title: t};
+      expect(byTitle['Present']?.availabilityStatus, 'available');
+      expect(byTitle['Deleted']?.availabilityStatus, 'missing');
 
       await db.close();
     });
+
+    test(
+      'folder-scoped full scan reconciles only within scanned folder',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(
+              id: 1,
+              title: 'FolderA Keep',
+              relativePath: 'Music/FolderA/',
+            ),
+            _audioItem(
+              id: 2,
+              title: 'FolderA Gone',
+              relativePath: 'Music/FolderA/',
+            ),
+            _audioItem(
+              id: 3,
+              title: 'FolderB Keep',
+              relativePath: 'Music/FolderB/',
+            ),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+
+        await svc.scanMediaStore(incremental: false);
+
+        fake.items = [
+          _audioItem(
+            id: 1,
+            title: 'FolderA Keep',
+            relativePath: 'Music/FolderA/',
+          ),
+          _audioItem(
+            id: 3,
+            title: 'FolderB Keep',
+            relativePath: 'Music/FolderB/',
+          ),
+        ];
+        final rescan = await svc.scanMediaStore(
+          incremental: false,
+          relativePathPrefix: 'Music/FolderA/',
+        );
+        expect(rescan['reconciliation_scope'], 'fullFolderScoped');
+        expect(rescan['discovered'], 1);
+        expect(rescan['missing_marked'], 1);
+
+        final tracks = await db.select(db.tracks).get();
+        final byTitle = {for (final t in tracks) t.title: t};
+        expect(byTitle['FolderA Keep']?.availabilityStatus, 'available');
+        expect(byTitle['FolderA Gone']?.availabilityStatus, 'missing');
+        expect(byTitle['FolderB Keep']?.availabilityStatus, 'available');
+
+        await db.close();
+      },
+    );
+
+    test('incremental scan never marks absent tracks missing', () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [
+          _audioItem(id: 1, title: 'Older Track', modifiedSec: 100),
+          _audioItem(id: 2, title: 'Latest Track', modifiedSec: 200),
+        ];
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+
+      await svc.scanMediaStore(incremental: false);
+
+      final incr = await svc.scanMediaStore(incremental: true);
+      expect(incr['reconciliation_scope'], 'incremental');
+      expect(incr['discovered'], 1);
+      expect(incr['missing_marked'], 0);
+
+      final tracks = await db.select(db.tracks).get();
+      expect(tracks.every((t) => t.availabilityStatus == 'available'), isTrue);
+
+      await db.close();
+    });
+
+    test(
+      'failed or incomplete paginated scan performs no destructive reconciliation',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(id: 1, title: 'Track 1', modifiedSec: 100),
+            _audioItem(id: 2, title: 'Track 2', modifiedSec: 101),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+
+        await svc.scanMediaStore(incremental: false);
+
+        // Case A: query failure on page 2 (after page 1 succeeded).
+        fake
+          ..resetQueryCounters()
+          ..queryError = StateError('Simulated MediaStore failure')
+          ..failOnPageIndex = 1;
+        await expectLater(
+          svc.scanMediaStore(incremental: false, pageSize: 1),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('Simulated MediaStore failure'),
+            ),
+          ),
+        );
+
+        // Case B: incomplete pagination (empty page while hasMore == true).
+        fake
+          ..resetQueryCounters()
+          ..queryError = null
+          ..failOnPageIndex = null
+          ..emptyIncompleteOnPageIndex = 1;
+        await expectLater(
+          svc.scanMediaStore(incremental: false, pageSize: 1),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('INCOMPLETE_SCAN'),
+            ),
+          ),
+        );
+
+        final tracksAfter = await db.select(db.tracks).get();
+        expect(tracksAfter, hasLength(2));
+        expect(
+          tracksAfter.every((t) => t.availabilityStatus == 'available'),
+          isTrue,
+        );
+        final refsAfter = await db.select(db.fileReferences).get();
+        expect(refsAfter.every((r) => r.isActive), isTrue);
+
+        await db.close();
+      },
+    );
   });
 
   group('Desktop Drift/SQLite benchmarks (100 / 500 / 1,000 tracks)', () {
@@ -336,8 +665,13 @@ void main() {
       test('benchmarks $n synthetic rows on file DB', () async {
         final tmp = await Directory.systemTemp.createTemp('skiddo_05b_bench_');
         try {
-          final db = PocDatabase(NativeDatabase(File(p.join(tmp.path, 'bench.sqlite'))));
-          final svc = LibraryBenchmarkService(db: db, client: _FakeMediaStoreClient());
+          final db = PocDatabase(
+            NativeDatabase(File(p.join(tmp.path, 'bench.sqlite'))),
+          );
+          final svc = LibraryBenchmarkService(
+            db: db,
+            client: _FakeMediaStoreClient(),
+          );
           final res = await svc.runSyntheticDbBenchmark(n);
           // ignore: avoid_print
           print('DESKTOP_DB_BENCH_$n: $res');
