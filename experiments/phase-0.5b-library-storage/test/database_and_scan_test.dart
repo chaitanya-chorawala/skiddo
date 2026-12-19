@@ -660,6 +660,290 @@ void main() {
     );
   });
 
+  group('Global scan watermark safety', () {
+    Future<void> seedWatermark(PocDatabase db, int sec) async {
+      await db
+          .into(db.scanState)
+          .insertOnConflictUpdate(
+            ScanStateCompanion.insert(
+              id: const Value(1),
+              lastMaxDateModifiedSec: Value(sec),
+              totalTracksIndexed: const Value(0),
+            ),
+          );
+    }
+
+    Future<int> readWatermark(PocDatabase db) async {
+      final row = await (db.select(
+        db.scanState,
+      )..where((s) => s.id.equals(1))).getSingle();
+      return row.lastMaxDateModifiedSec;
+    }
+
+    test('folder-scoped scan cannot advance global watermark', () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [
+          _audioItem(
+            id: 1,
+            title: 'Folder A New',
+            modifiedSec: 500,
+            relativePath: 'Music/FolderA/',
+          ),
+        ];
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+      await seedWatermark(db, 100);
+
+      final res = await svc.scanMediaStore(
+        incremental: false,
+        relativePathPrefix: 'Music/FolderA/',
+      );
+      expect(res['reconciliation_scope'], 'fullFolderScoped');
+      expect(res['discovered'], 1);
+      expect(res['watermark_advanced'], isFalse);
+      expect(await readWatermark(db), 100);
+
+      await db.close();
+    });
+
+    test('duration-filtered scan cannot advance global watermark', () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [
+          _audioItem(
+            id: 1,
+            title: 'Long Track',
+            durationMs: 60000,
+            modifiedSec: 500,
+          ),
+        ];
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+      await seedWatermark(db, 100);
+
+      final res = await svc.scanMediaStore(
+        incremental: false,
+        minDurationMs: 30000,
+      );
+      expect(res['reconciliation_scope'], 'durationFiltered');
+      expect(res['discovered'], 1);
+      expect(res['watermark_advanced'], isFalse);
+      expect(await readWatermark(db), 100);
+
+      await db.close();
+    });
+
+    test('incremental scan cannot advance global watermark', () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [_audioItem(id: 1, title: 'Newer Track', modifiedSec: 500)];
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+      await seedWatermark(db, 100);
+
+      final res = await svc.scanMediaStore(incremental: true);
+      expect(res['reconciliation_scope'], 'incremental');
+      expect(res['discovered'], 1);
+      expect(res['watermark_advanced'], isFalse);
+      expect(await readWatermark(db), 100);
+
+      await db.close();
+    });
+
+    test(
+      'complete unfiltered multi-page scan advances watermark to max timestamp',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(id: 1, title: 'Track 200', modifiedSec: 200),
+            _audioItem(id: 2, title: 'Track 350', modifiedSec: 350),
+            _audioItem(id: 3, title: 'Track 500', modifiedSec: 500),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+        await seedWatermark(db, 100);
+
+        final res = await svc.scanMediaStore(incremental: false, pageSize: 1);
+        expect(res['reconciliation_scope'], 'fullUnfiltered');
+        expect(res['discovered'], 3);
+        expect(res['watermark_advanced'], isTrue);
+        expect(res['last_max_date_modified_sec'], 500);
+        expect(await readWatermark(db), 500);
+
+        await db.close();
+      },
+    );
+
+    test('failed full scan does not advance watermark', () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [
+          _audioItem(id: 1, title: 'Page 1', modifiedSec: 500),
+          _audioItem(id: 2, title: 'Page 2', modifiedSec: 600),
+        ]
+        ..queryError = StateError('Simulated page 2 failure')
+        ..failOnPageIndex = 1;
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+      await seedWatermark(db, 100);
+
+      await expectLater(
+        svc.scanMediaStore(incremental: false, pageSize: 1),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('Simulated page 2 failure'),
+          ),
+        ),
+      );
+      expect(await readWatermark(db), 100);
+      expect(await db.select(db.tracks).get(), isEmpty);
+
+      await db.close();
+    });
+
+    test('incomplete pagination does not advance watermark', () async {
+      final db = PocDatabase(NativeDatabase.memory());
+      final fake = _FakeMediaStoreClient()
+        ..items = [
+          _audioItem(id: 1, title: 'Page 1', modifiedSec: 500),
+          _audioItem(id: 2, title: 'Page 2', modifiedSec: 600),
+        ]
+        ..emptyIncompleteOnPageIndex = 1;
+      final svc = LibraryBenchmarkService(db: db, client: fake);
+      await seedWatermark(db, 100);
+
+      await expectLater(
+        svc.scanMediaStore(incremental: false, pageSize: 1),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('INCOMPLETE_SCAN'),
+          ),
+        ),
+      );
+      expect(await readWatermark(db), 100);
+      expect(await db.select(db.tracks).get(), isEmpty);
+
+      await db.close();
+    });
+
+    test(
+      'failed database operation rolls back transaction and preserves watermark',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(id: 1, title: 'First Track', modifiedSec: 300),
+            _audioItem(id: 2, title: 'Failing Track', modifiedSec: 500),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+        await seedWatermark(db, 100);
+
+        // Force SQLite to abort inside the scan transaction after row 1 inserts.
+        await db.customStatement('''
+          CREATE TRIGGER fail_second_ref
+          BEFORE INSERT ON file_references
+          WHEN NEW.media_store_id = 2
+          BEGIN
+            SELECT RAISE(ABORT, 'Simulated DB write failure');
+          END;
+        ''');
+
+        await expectLater(
+          svc.scanMediaStore(incremental: false),
+          throwsA(anything),
+        );
+        expect(await readWatermark(db), 100);
+        expect(await db.select(db.tracks).get(), isEmpty);
+        expect(await db.select(db.fileReferences).get(), isEmpty);
+        final pragmas = await db.inspectPragmas();
+        expect(pragmas['integrity_check'], 'ok');
+
+        await db.close();
+      },
+    );
+
+    test(
+      'watermark never moves backwards or resets on empty library',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [_audioItem(id: 1, title: 'Older Track', modifiedSec: 350)];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+        await seedWatermark(db, 500);
+
+        final res = await svc.scanMediaStore(incremental: false);
+        expect(res['reconciliation_scope'], 'fullUnfiltered');
+        expect(res['watermark_advanced'], isFalse);
+        expect(await readWatermark(db), 500);
+
+        fake.items = [];
+        final emptyRes = await svc.scanMediaStore(incremental: false);
+        expect(emptyRes['discovered'], 0);
+        expect(emptyRes['watermark_advanced'], isFalse);
+        expect(await readWatermark(db), 500);
+
+        await db.close();
+      },
+    );
+
+    test(
+      'cross-folder discovery regression: folder-scoped scan does not hide newer track in another folder',
+      () async {
+        final db = PocDatabase(NativeDatabase.memory());
+        final fake = _FakeMediaStoreClient()
+          ..items = [
+            _audioItem(
+              id: 1,
+              title: 'Folder A Track',
+              modifiedSec: 500,
+              relativePath: 'Music/FolderA/',
+            ),
+          ];
+        final svc = LibraryBenchmarkService(db: db, client: fake);
+        await seedWatermark(db, 100);
+
+        final folderScan = await svc.scanMediaStore(
+          incremental: false,
+          relativePathPrefix: 'Music/FolderA/',
+        );
+        expect(folderScan['reconciliation_scope'], 'fullFolderScoped');
+        expect(folderScan['added'], 1);
+        expect(await readWatermark(db), 100);
+
+        // New track arrives in Folder B with timestamp between 100 and 500.
+        fake.items = [
+          _audioItem(
+            id: 1,
+            title: 'Folder A Track',
+            modifiedSec: 500,
+            relativePath: 'Music/FolderA/',
+          ),
+          _audioItem(
+            id: 2,
+            title: 'Folder B Track',
+            modifiedSec: 300,
+            relativePath: 'Music/FolderB/',
+          ),
+        ];
+
+        final incr = await svc.scanMediaStore(incremental: true);
+        expect(incr['reconciliation_scope'], 'incremental');
+        expect(incr['since_date_modified_sec'], 100);
+        expect(incr['added'], 1);
+        expect(await readWatermark(db), 100);
+
+        final tracks = await db.select(db.tracks).get();
+        expect(tracks.map((t) => t.title).toSet(), {
+          'Folder A Track',
+          'Folder B Track',
+        });
+
+        await db.close();
+      },
+    );
+  });
+
   group('Desktop Drift/SQLite benchmarks (100 / 500 / 1,000 tracks)', () {
     for (final n in [100, 500, 1000]) {
       test('benchmarks $n synthetic rows on file DB', () async {

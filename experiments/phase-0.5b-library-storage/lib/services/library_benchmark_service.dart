@@ -98,7 +98,12 @@ class LibraryBenchmarkService {
     var updated = 0;
     var unchanged = 0;
     var missingMarked = 0;
-    var maxModSec = state?.lastMaxDateModifiedSec ?? 0;
+    final previousWatermarkSec = state?.lastMaxDateModifiedSec ?? 0;
+    final canAdvanceWatermark =
+        scanComplete &&
+        reconciliationScope == ScanReconciliationScope.fullUnfiltered &&
+        allItems.isNotEmpty;
+    var maxModSec = previousWatermarkSec;
 
     await db.transaction(() async {
       final existingRefs = await db.select(db.fileReferences).get();
@@ -107,7 +112,7 @@ class LibraryBenchmarkService {
 
       for (final item in allItems) {
         seenUris.add(item.uri);
-        if (item.dateModifiedSec > maxModSec) {
+        if (canAdvanceWatermark && item.dateModifiedSec > maxModSec) {
           maxModSec = item.dateModifiedSec;
         }
         final title = (item.title?.trim().isNotEmpty ?? false)
@@ -226,13 +231,19 @@ class LibraryBenchmarkService {
               lastScanCompletedAtMs: Value(
                 DateTime.now().millisecondsSinceEpoch,
               ),
-              lastMaxDateModifiedSec: Value(maxModSec),
+              lastMaxDateModifiedSec: Value(
+                canAdvanceWatermark ? maxModSec : previousWatermarkSec,
+              ),
               totalTracksIndexed: Value(totalCount),
             ),
           );
     });
     dbSw.stop();
     totalSw.stop();
+
+    final persistedWatermarkSec = canAdvanceWatermark
+        ? maxModSec
+        : previousWatermarkSec;
 
     return {
       'mode': incremental ? 'incremental' : 'full',
@@ -247,6 +258,8 @@ class LibraryBenchmarkService {
       'db_write_ms': dbSw.elapsedMilliseconds,
       'total_ms': totalSw.elapsedMilliseconds,
       'since_date_modified_sec': sinceSec,
+      'last_max_date_modified_sec': persistedWatermarkSec,
+      'watermark_advanced': persistedWatermarkSec > previousWatermarkSec,
     };
   }
 

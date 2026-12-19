@@ -41,10 +41,11 @@
 | Check / Test | Environment | Status | Key Result |
 |---|---|---|---|
 | `flutter analyze --no-fatal-infos` | Desktop (Windows 11) | **PASS** | 0 errors, 0 warnings, 1 info (`material.dart` deprecation on Flutter 3.50.3) |
-| `flutter test` (14 unit/DB tests) | Desktop (Windows 11) | **PASS** | Original 8 tests + 6 reconciliation/permission/pagination regression tests; 100/500/1k desktop DB benchmarks |
-| Debug APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `96.69 MB` (post-fix rebuild, 75.6s; initial build was `78.81 MB`) |
-| R8 Release APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `17.31 MB` (post-fix rebuild, 63.4s) |
-| Filtered-scan reconciliation re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix Dart reconciliation rule verified via deterministic unit tests (`14/14`); synthetic device fixtures were already cleaned up |
+| `flutter test` (23 unit/DB tests) | Desktop (Windows 11) | **PASS** | Original 8 tests + 6 reconciliation/permission/pagination tests + 9 global watermark safety tests; 100/500/1k desktop DB benchmarks |
+| Debug APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `96.69 MB` (post-watermark-fix rebuild, 60.8s; initial build was `78.81 MB`) |
+| R8 Release APK build (`android-arm64`) | Desktop (Windows 11) | **PASS** | `17.31 MB` (post-watermark-fix rebuild, 58.1s) |
+| Filtered-scan reconciliation re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix Dart reconciliation rule verified via deterministic unit tests; synthetic device fixtures were already cleaned up |
+| Global watermark safety re-test | Pixel 6a (API 37) | **NOT PERFORMED** | Post-fix Dart watermark rule verified via 9 deterministic unit tests (`23/23` total); synthetic device fixtures were already cleaned up |
 | 16 KB ZIP & ELF `PT_LOAD` alignment | R8 Release APK | **PASS** | All 6 `.so` files ZIP-aligned (`-P 16`) and `PT_LOAD` `>= 16384` (0x4000) |
 | Runtime permission grant (`READ_MEDIA_AUDIO`) | Pixel 6a (API 37) | **PASS** | Real Android dialog granted |
 | Full MediaStore scan (100 synthetic files) | Pixel 6a (API 37) | **PASS** | `100` discovered/added, `16.79 ms` query, `88 ms` DB write, `189 ms` total |
@@ -247,3 +248,50 @@ All 14 tests passed deterministically without a physical device (including the 6
 - `DESKTOP_DB_BENCH_1000`: insert `150 ms`, select `13 ms`, indexed SHA-256 `0 ms`, update `4 ms`, cascade delete `16 ms`
 
 All original Pixel 6a (Android 17, API 37) benchmark numbers in Sections 3–6 remain unchanged and valid.
+
+---
+
+## 10. Follow-Up Fix: Global Scan Watermark Safety (`scanState.lastMaxDateModifiedSec`)
+
+### Original Defect (identified reviewing `cf0feec`)
+In `lib/services/library_benchmark_service.dart` (`scanMediaStore()`), `scanState.lastMaxDateModifiedSec` was advanced to the maximum `dateModifiedSec` seen in *any* scan, including folder-scoped, duration-filtered, and incremental scans.
+
+**Cross-folder discovery impact:** If the global watermark was `100`, a folder-scoped scan of Folder A finding a track modified at `500` would advance the global watermark to `500`. A subsequent incremental scan (`DATE_MODIFIED >= 500`) could then silently miss a newly added track in Folder B modified at `300`.
+
+### Implemented Policy
+`canAdvanceWatermark = scanComplete && reconciliationScope == ScanReconciliationScope.fullUnfiltered && allItems.isNotEmpty`.
+- **Only** a successful, complete, non-empty, unfiltered full-library scan may advance `scanState.lastMaxDateModifiedSec`.
+- Folder-scoped, duration-filtered, and incremental scans **never** advance the global watermark.
+- Failed queries, incomplete pagination (`hasMore && items.isEmpty`), and permission-denied scans abort before `db.transaction(...)` and leave the watermark unchanged.
+- Failed database operations inside `db.transaction(...)` roll back atomically so the watermark remains unchanged.
+- Empty unfiltered results (`allItems.isEmpty`) do **not** overwrite a valid existing watermark with `0`.
+- The watermark **never moves backwards** (updates only when `item.dateModifiedSec > previousWatermarkSec`).
+- **Null/unreliable timestamps:** When MediaStore returns `NULL` for `DATE_MODIFIED`, `MediaStoreAudioItem.dateModifiedSec` defaults to `0`, which cannot advance or reduce any watermark `>= 0`.
+- Returned map now also includes `'last_max_date_modified_sec'` and `'watermark_advanced'`.
+
+### Regression Tests Added (`test/database_and_scan_test.dart`, all 9 PASS)
+1. `folder-scoped scan cannot advance global watermark`
+2. `duration-filtered scan cannot advance global watermark`
+3. `incremental scan cannot advance global watermark`
+4. `complete unfiltered multi-page scan advances watermark to max timestamp`
+5. `failed full scan does not advance watermark`
+6. `incomplete pagination does not advance watermark`
+7. `failed database operation rolls back transaction and preserves watermark`
+8. `watermark never moves backwards or resets on empty library`
+9. `cross-folder discovery regression: folder-scoped scan does not hide newer track in another folder`
+
+### Updated Desktop Validation Benchmarks (distinct from original Pixel 6a runs)
+- `DESKTOP_DB_BENCH_100`: insert `89 ms`, select `3 ms`, indexed SHA-256 `1 ms`, update `3 ms`, cascade delete `3 ms`
+- `DESKTOP_DB_BENCH_500`: insert `156 ms`, select `13 ms`, indexed SHA-256 `1 ms`, update `2 ms`, cascade delete `10 ms`
+- `DESKTOP_DB_BENCH_1000`: insert `155 ms`, select `9 ms`, indexed SHA-256 `0 ms`, update `4 ms`, cascade delete `15 ms`
+
+### Open Production Follow-Ups (explicitly not solved in this task)
+1. Restore `isActive = true` and `availabilityStatus = 'available'` when a previously missing track reappears unchanged.
+2. Add an empty-cursor circuit breaker so an unexpectedly empty MediaStore result cannot wipe a library.
+3. Normalize MediaStore `"<unknown>"` metadata values to `null`.
+4. Batch SHA-256 database and IPC updates.
+5. Consider ABI filters or per-ABI splits to omit unused native libraries.
+6. Remember SHA-256 verifies byte identity, not audio decodability.
+7. Handle API 26–32 pagination and `RELATIVE_PATH` limitations.
+8. Escape SQL wildcard characters (`%`, `_`) in folder-prefix queries.
+9. Investigate `null` MediaStore cursor behavior.
