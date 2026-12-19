@@ -50,6 +50,10 @@ class PocAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   void _publishMediaItem(PocTrack track, int index) {
+    // Only update MediaItem here. Do NOT force a PlaybackState publish from
+    // `latestSnapshot`, which can still hold the previous track's queueIndex
+    // and position before DualDeckEngine calls `_emit()`. The immediately
+    // following `_publishSnapshot()` publishes PlaybackState once via the gate.
     mediaItem.add(
       MediaItem(
         id: track.id,
@@ -61,10 +65,16 @@ class PocAudioHandler extends BaseAudioHandler with SeekHandler {
             : null,
       ),
     );
-    final snap = latestSnapshot;
-    if (snap != null) {
-      _maybePublishPlaybackState(snap, force: true, overrideReason: 'media_item_changed');
-    }
+  }
+
+  /// Exposed strictly for unit testing MediaItem + PlaybackState sync ordering.
+  void debugApplyMediaItemAndSnapshot({
+    required PocTrack track,
+    required int index,
+    required EngineSnapshot snapshot,
+  }) {
+    _publishMediaItem(track, index);
+    _publishSnapshot(snapshot);
   }
 
   void _publishSnapshot(EngineSnapshot snap) {

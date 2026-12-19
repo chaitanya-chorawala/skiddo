@@ -349,25 +349,35 @@ class DualDeckEngine {
 
     _subs.add(
       player.currentIndexStream.listen((idx) {
-        if (id == _activeDeck && _isGaplessLoaded && idx != null) {
-          final playable = _playableTracks();
-          if (idx >= 0 && idx < playable.length) {
-            final track = playable[idx];
-            final globalIdx = tracks.indexWhere((t) => t.id == track.id);
-            if (globalIdx >= 0 && globalIdx != _currentTrackIndex) {
-              _currentTrackIndex = globalIdx;
-              _setTrackFor(id, track);
-              _transitionsCompleted++;
-              onMediaItemChanged(track, _currentTrackIndex);
-              logger.log('gapless_index_advance', {
-                'track_id': track.id,
-                'transitions': _transitionsCompleted,
-              });
-            }
-          }
+        if (id == _activeDeck && _isGaplessLoaded) {
+          applyGaplessIndexChange(id, idx);
         }
       }),
     );
+  }
+
+  /// Applies a gapless track-index advance and immediately emits a fresh
+  /// [EngineSnapshot] right after [onMediaItemChanged] so `MediaItem` and
+  /// `PlaybackState` metadata remain synchronized without stale publications.
+  bool applyGaplessIndexChange(DeckId id, int? playableIndex) {
+    if (playableIndex == null) return false;
+    final playable = _playableTracks();
+    if (playableIndex < 0 || playableIndex >= playable.length) return false;
+
+    final track = playable[playableIndex];
+    final globalIdx = tracks.indexWhere((t) => t.id == track.id);
+    if (globalIdx < 0 || globalIdx == _currentTrackIndex) return false;
+
+    _currentTrackIndex = globalIdx;
+    _setTrackFor(id, track);
+    _transitionsCompleted++;
+    onMediaItemChanged(track, _currentTrackIndex);
+    logger.log('gapless_index_advance', {
+      'track_id': track.id,
+      'transitions': _transitionsCompleted,
+    });
+    _emit();
+    return true;
   }
 
   void updateAppLifecycle(String state) {
