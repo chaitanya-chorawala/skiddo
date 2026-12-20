@@ -49,10 +49,29 @@ Float32List _makeClickTrack({
   return out;
 }
 
+Float32List _makeStereoSine({
+  required int sampleRateHz,
+  required double durationSec,
+  required double freqHz,
+  required double leftAmp,
+  required double rightAmp,
+  double rightPhaseSign = 1.0,
+}) {
+  final frames = (sampleRateHz * durationSec).round();
+  final out = Float32List(frames * 2);
+  for (var i = 0; i < frames; i++) {
+    final base = math.sin(2.0 * math.pi * freqHz * i / sampleRateHz);
+    out[i * 2] = leftAmp * base;
+    out[i * 2 + 1] = rightAmp * rightPhaseSign * base;
+  }
+  return out;
+}
+
 Float32List _makeAbabcbTrack({
   required int sampleRateHz,
   double sectionSec = 20.0,
   double bpm = 120.0,
+  double gain = 1.0,
 }) {
   final frames = (sampleRateHz * sectionSec * 6).round();
   final beatSec = 60.0 / bpm;
@@ -101,7 +120,7 @@ Float32List _makeAbabcbTrack({
               math.exp(-beatPos / 0.08) *
               math.sin(2.0 * math.pi * 110.0 * beatPos);
     }
-    out[i] = (env * sample).clamp(-0.98, 0.98);
+    out[i] = (env * sample).clamp(-0.98, 0.98) * gain;
   }
   return out;
 }
@@ -164,6 +183,136 @@ void main() {
       expect(res.status, 'ok');
       expect(res.lufs!, closeTo(-20.00, 0.15));
     });
+
+    test(
+      'DspPipeline preserves stereo channels for BS.1770 (matches Kotlin ref)',
+      () {
+        final amp = math.pow(10.0, -20.0 / 20.0).toDouble();
+
+        // Mono 1 kHz @ -20 dBFS peak (Kotlin ref on Pixel 6a: -23.003506 LKFS)
+        final mono = _makeSine(
+          sampleRateHz: 48000,
+          durationSec: 5.0,
+          freqHz: 1000.0,
+          amplitude: amp,
+        );
+        final monoRes = DspPipeline.analyzeChunks(
+          sampleRateHz: 48000,
+          channels: 1,
+          chunks: <Float32List>[mono],
+          includeSpectral: false,
+        );
+        expect(monoRes.lufs.status, 'ok');
+        expect(monoRes.lufs.lufs!, closeTo(-23.003506, 0.02));
+
+        // Dual-mono stereo 1 kHz @ -20 dBFS peak (Kotlin ref: -19.993206 LKFS)
+        final dualMono = _makeStereoSine(
+          sampleRateHz: 48000,
+          durationSec: 5.0,
+          freqHz: 1000.0,
+          leftAmp: amp,
+          rightAmp: amp,
+        );
+        final dualMonoRes = DspPipeline.analyzeChunks(
+          sampleRateHz: 48000,
+          channels: 2,
+          chunks: <Float32List>[dualMono],
+          includeSpectral: false,
+        );
+        expect(dualMonoRes.lufs.status, 'ok');
+        expect(dualMonoRes.lufs.lufs!, closeTo(-19.993206, 0.02));
+        expect(
+          dualMonoRes.lufs.lufs! - monoRes.lufs.lufs!,
+          closeTo(3.0103, 0.02),
+        );
+
+        // Anti-phase stereo (would cancel to silence if averaged to mono first)
+        final antiPhase = _makeStereoSine(
+          sampleRateHz: 48000,
+          durationSec: 5.0,
+          freqHz: 1000.0,
+          leftAmp: amp,
+          rightAmp: amp,
+          rightPhaseSign: -1.0,
+        );
+        final antiPhaseRes = DspPipeline.analyzeChunks(
+          sampleRateHz: 48000,
+          channels: 2,
+          chunks: <Float32List>[antiPhase],
+          includeSpectral: false,
+        );
+        expect(antiPhaseRes.lufs.status, 'ok');
+        expect(antiPhaseRes.lufs.lufs!, closeTo(dualMonoRes.lufs.lufs!, 1e-6));
+
+        // Left-only and right-only signals match mono loudness (~ -23.00 LKFS)
+        final leftOnly = _makeStereoSine(
+          sampleRateHz: 48000,
+          durationSec: 5.0,
+          freqHz: 1000.0,
+          leftAmp: amp,
+          rightAmp: 0.0,
+        );
+        final rightOnly = _makeStereoSine(
+          sampleRateHz: 48000,
+          durationSec: 5.0,
+          freqHz: 1000.0,
+          leftAmp: 0.0,
+          rightAmp: amp,
+        );
+        final leftRes = DspPipeline.analyzeChunks(
+          sampleRateHz: 48000,
+          channels: 2,
+          chunks: <Float32List>[leftOnly],
+          includeSpectral: false,
+        );
+        final rightRes = DspPipeline.analyzeChunks(
+          sampleRateHz: 48000,
+          channels: 2,
+          chunks: <Float32List>[rightOnly],
+          includeSpectral: false,
+        );
+        expect(leftRes.lufs.status, 'ok');
+        expect(rightRes.lufs.status, 'ok');
+        expect(leftRes.lufs.lufs!, closeTo(monoRes.lufs.lufs!, 1e-6));
+        expect(rightRes.lufs.lufs!, closeTo(monoRes.lufs.lufs!, 1e-6));
+
+        // Different channel levels: L = -20 dBFS, R = -26 dBFS
+        // Combined power factor = 1 + 10^(-6/10) ≈ 1.251189 -> +0.973 dB above mono
+        final ampM26 = math.pow(10.0, -26.0 / 20.0).toDouble();
+        final asym = _makeStereoSine(
+          sampleRateHz: 48000,
+          durationSec: 5.0,
+          freqHz: 1000.0,
+          leftAmp: amp,
+          rightAmp: ampM26,
+        );
+        final asymRes = DspPipeline.analyzeChunks(
+          sampleRateHz: 48000,
+          channels: 2,
+          chunks: <Float32List>[asym],
+          includeSpectral: false,
+        );
+        final expectedDeltaDb =
+            10.0 * math.log(1.0 + math.pow(10.0, -6.0 / 10.0)) / math.ln10;
+        expect(asymRes.lufs.status, 'ok');
+        expect(
+          asymRes.lufs.lufs!,
+          closeTo(monoRes.lufs.lufs! + expectedDeltaDb, 0.02),
+        );
+
+        // Stereo digital silence -> gated_silence
+        final silence = Float32List(48000 * 3 * 2);
+        final silRes = DspPipeline.analyzeChunks(
+          sampleRateHz: 48000,
+          channels: 2,
+          chunks: <Float32List>[silence],
+          includeSpectral: false,
+        );
+        expect(silRes.lufs.status, 'gated_silence');
+        expect(silRes.lufs.lufs, isNull);
+        expect(silRes.rmsPeak.samplePeak, 0.0);
+      },
+    );
 
     test('K-weighting differs from unweighted RMS at 60 Hz vs 4 kHz', () {
       const amp = 0.25;
@@ -329,7 +478,76 @@ void main() {
   });
 
   group('Hook heuristic edge cases', () {
-    test('returns empty list for very short tracks', () {
+    test('returns empty list for 10-second digital silence', () {
+      const sr = 44100;
+      final silence = Float32List(sr * 10);
+      final res = DspPipeline.analyzeChunks(
+        sampleRateHz: sr,
+        chunks: <Float32List>[silence],
+      );
+      expect(res.lufs.status, 'gated_silence');
+      expect(res.hooks, isEmpty);
+    });
+
+    test('returns empty list for near-silent noise and faint tone', () {
+      const sr = 22050;
+      final rng = math.Random(1337);
+      // -80 dBFS white noise (amplitude ~1e-4, below BS.1770 -70 dBFS floor)
+      final ampNoise = math.pow(10.0, -80.0 / 20.0).toDouble();
+      final noise = Float32List(sr * 15);
+      for (var i = 0; i < noise.length; i++) {
+        noise[i] = ampNoise * (rng.nextDouble() * 2.0 - 1.0);
+      }
+      final noiseRes = DspPipeline.analyzeChunks(
+        sampleRateHz: sr,
+        chunks: <Float32List>[noise],
+      );
+      expect(noiseRes.hooks, isEmpty);
+
+      // -74 dBFS faint sine tone
+      final ampFaint = math.pow(10.0, -74.0 / 20.0).toDouble();
+      final faint = _makeSine(
+        sampleRateHz: sr,
+        durationSec: 15.0,
+        freqHz: 440.0,
+        amplitude: ampFaint,
+      );
+      final faintRes = DspPipeline.analyzeChunks(
+        sampleRateHz: sr,
+        chunks: <Float32List>[faint],
+      );
+      expect(faintRes.hooks, isEmpty);
+    });
+
+    test('detects hook on quiet but genuinely non-silent music (-40 dBFS)', () {
+      const sr = 22050;
+      final quietGain = math.pow(10.0, -40.0 / 20.0).toDouble();
+      final pcm = _makeAbabcbTrack(
+        sampleRateHz: sr,
+        sectionSec: 20.0,
+        gain: quietGain,
+      );
+      final res = DspPipeline.analyzeChunks(
+        sampleRateHz: sr,
+        chunks: <Float32List>[pcm],
+      );
+      expect(res.hooks, isNotEmpty);
+      final top = res.hooks.first;
+      final centerSec = ((top.startMs + top.endMs) / 2.0) / 1000.0;
+      final inB =
+          (centerSec >= 20.0 && centerSec <= 40.0) ||
+          (centerSec >= 60.0 && centerSec <= 80.0) ||
+          (centerSec >= 100.0 && centerSec <= 120.0);
+      expect(
+        inB,
+        isTrue,
+        reason:
+            'Expected quiet (-40 dBFS) top hook inside B, got ${top.startMs}-${top.endMs}ms',
+      );
+      expect(top.score, greaterThan(0.4));
+    });
+
+    test('returns empty list for very short and empty inputs', () {
       const sr = 22050;
       final pcm = _makeSine(
         sampleRateHz: sr,
@@ -341,12 +559,17 @@ void main() {
       final spec = (StreamingSpectralExtractor(
         sampleRateHz: sr,
       )..addSamples(pcm, pcm.length)).finalize();
-      final hooks = HookHeuristic.detect(
-        rmsPeak: rms,
-        spectral: spec,
-        durationSec: 2.0,
+      expect(
+        HookHeuristic.detect(rmsPeak: rms, spectral: spec, durationSec: 2.0),
+        isEmpty,
       );
-      expect(hooks, isEmpty);
+
+      final emptyRes = DspPipeline.analyzeChunks(
+        sampleRateHz: sr,
+        chunks: const <Float32List>[],
+      );
+      expect(emptyRes.totalFrames, 0);
+      expect(emptyRes.hooks, isEmpty);
     });
   });
 }

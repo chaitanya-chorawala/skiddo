@@ -14,12 +14,37 @@ import 'pcm_models.dart';
 class HookHeuristic {
   const HookHeuristic._();
 
+  /// ITU-R BS.1770-4 absolute silence gating floor expressed as linear RMS
+  /// (`10^(-70 / 20) ≈ 3.162e-4`). Signals wholly below this level carry no
+  /// meaningful musical loudness and must not yield hook candidates.
+  static final double _absSilenceGateRms = math
+      .pow(10.0, -70.0 / 20.0)
+      .toDouble();
+
+  /// Minimum non-degenerate score required to emit a candidate. Prevents
+  /// flat/zero-feature recordings from emitting meaningless `0.0` candidates.
+  static const double _minCandidateScore = 1e-4;
+
+  /// Minimum feature span below which normalization returns zeros instead of
+  /// amplifying numerical or dithering noise to `[0, 1]`.
+  static const double _minRmsRange = 1e-5;
+  static const double _minGenericRange = 1e-6;
+
   static List<HookCandidate> detect({
     required RmsPeakSummary rmsPeak,
     required SpectralFeaturesSummary spectral,
     required double durationSec,
     int maxCandidates = 3,
   }) {
+    if (maxCandidates <= 0 ||
+        !durationSec.isFinite ||
+        durationSec <= 0.0 ||
+        rmsPeak.frameRms.isEmpty ||
+        !rmsPeak.samplePeak.isFinite ||
+        rmsPeak.samplePeak < _absSilenceGateRms) {
+      return const <HookCandidate>[];
+    }
+
     final secCount = math.min(
       spectral.chromaSecondCount,
       math.max(1, durationSec.floor()),
@@ -51,21 +76,59 @@ class HookHeuristic {
       secCount,
     );
 
-    final normRms = _minMaxNormalize(secRms);
-    final normOnset = _minMaxNormalize(secOnset);
-    final normMid = _minMaxNormalize(secMid);
+    // Reject completely silent or near-silent inputs wholly below the BS.1770
+    // absolute silence gate (-70 dBFS RMS) without rejecting quiet real music
+    // (e.g., -50 to -35 dBFS acoustic recordings).
+    var maxSecRms = 0.0;
+    for (var i = 0; i < secCount; i++) {
+      if (secRms[i] > maxSecRms) maxSecRms = secRms[i];
+    }
+    if (maxSecRms < _absSilenceGateRms) {
+      return const <HookCandidate>[];
+    }
+
+    // Verify at least one second carries valid chroma or spectral/onset activity.
+    final chroma = spectral.chromaSeconds;
+    final secHasChroma = List<bool>.filled(secCount, false);
+    var anyChroma = false;
+    for (var i = 0; i < secCount; i++) {
+      final off = i * 12;
+      var normSq = 0.0;
+      for (var p = 0; p < 12; p++) {
+        final v = chroma[off + p];
+        if (v.isFinite) normSq += v * v;
+      }
+      if (normSq > 1e-6) {
+        secHasChroma[i] = true;
+        anyChroma = true;
+      }
+    }
+    var maxSecMid = 0.0;
+    var maxSecOnset = 0.0;
+    for (var i = 0; i < secCount; i++) {
+      if (secMid[i] > maxSecMid) maxSecMid = secMid[i];
+      if (secOnset[i] > maxSecOnset) maxSecOnset = secOnset[i];
+    }
+    if (!anyChroma && maxSecMid < 1e-6 && maxSecOnset < 1e-6) {
+      return const <HookCandidate>[];
+    }
+
+    final normRms = _minMaxNormalize(secRms, minRange: _minRmsRange);
+    final normOnset = _minMaxNormalize(secOnset, minRange: _minGenericRange);
+    final normMid = _minMaxNormalize(secMid, minRange: _minGenericRange);
 
     // Build 1-second L2-normalized feature vectors (12 chroma + scaled energy)
     // and compute repetition + novelty directly from cosine SSM.
     final ssm = Float32List(secCount * secCount);
-    final chroma = spectral.chromaSeconds;
     for (var i = 0; i < secCount; i++) {
       for (var j = i; j < secCount; j++) {
         var dot = 0.0;
-        final offI = i * 12;
-        final offJ = j * 12;
-        for (var p = 0; p < 12; p++) {
-          dot += chroma[offI + p] * chroma[offJ + p];
+        if (secHasChroma[i] && secHasChroma[j]) {
+          final offI = i * 12;
+          final offJ = j * 12;
+          for (var p = 0; p < 12; p++) {
+            dot += chroma[offI + p] * chroma[offJ + p];
+          }
         }
         // Include energy closeness so quiet verse and loud chorus stay separated.
         final eSim = 1.0 - (normRms[i] - normRms[j]).abs();
@@ -77,14 +140,17 @@ class HookHeuristic {
 
     // Repetition score per second: mean of top-K off-diagonal similarities
     // separated by at least 8 seconds so self-neighborhood isn't counted.
+    // Silent or featureless seconds never count as musical repetition.
     final minRepGap = math.min(8, math.max(2, windowSec ~/ 2));
     final rawRep = Float32List(secCount);
     for (var i = 0; i < secCount; i++) {
+      if (secRms[i] < _absSilenceGateRms || !secHasChroma[i]) continue;
       final rowOff = i * secCount;
       var bestSum = 0.0;
       var bestCount = 0;
       for (var j = 0; j < secCount; j++) {
         if ((i - j).abs() < minRepGap) continue;
+        if (secRms[j] < _absSilenceGateRms || !secHasChroma[j]) continue;
         final s = ssm[rowOff + j];
         if (s > 0.72) {
           bestSum += s;
@@ -97,7 +163,7 @@ class HookHeuristic {
                 math.min(1.0, bestCount / 10.0)
           : 0.0;
     }
-    final normRep = _minMaxNormalize(rawRep);
+    final normRep = _minMaxNormalize(rawRep, minRange: _minGenericRange);
 
     // Checkerboard novelty along the diagonal for boundary alignment.
     final halfK = math.min(4, math.max(2, secCount ~/ 12));
@@ -117,23 +183,27 @@ class HookHeuristic {
       }
       rawNov[t] = math.max(0.0, (same - diff) / (halfK * halfK * 4));
     }
-    final normNov = _minMaxNormalize(rawNov);
+    final normNov = _minMaxNormalize(rawNov, minRange: _minGenericRange);
 
     // Slide candidate window over seconds with edge penalty for extreme intro/outro.
     final scored = <HookCandidate>[];
     final maxStart = secCount - windowSec;
     for (var start = 0; start <= maxStart; start++) {
       final end = start + windowSec;
+      var winRawRms = 0.0;
       var repS = 0.0;
       var rmsS = 0.0;
       var onsetS = 0.0;
       var midS = 0.0;
       for (var t = start; t < end; t++) {
+        winRawRms += secRms[t];
         repS += normRep[t];
         rmsS += normRms[t];
         onsetS += normOnset[t];
         midS += normMid[t];
       }
+      winRawRms /= windowSec;
+      if (winRawRms < _absSilenceGateRms) continue;
       repS /= windowSec;
       rmsS /= windowSec;
       onsetS /= windowSec;
@@ -151,6 +221,8 @@ class HookHeuristic {
         if (start < 5) score *= 0.85;
         if (end > secCount - 5) score *= 0.85;
       }
+
+      if (!score.isFinite || score < _minCandidateScore) continue;
 
       final tags = <String>[];
       if (repS >= 0.6) tags.add('high_repetition');
@@ -213,7 +285,10 @@ class HookHeuristic {
     return out;
   }
 
-  static Float32List _minMaxNormalize(Float32List arr) {
+  static Float32List _minMaxNormalize(
+    Float32List arr, {
+    double minRange = 1e-8,
+  }) {
     final n = arr.length;
     final out = Float32List(n);
     if (n == 0) return out;
@@ -224,7 +299,7 @@ class HookHeuristic {
       if (arr[i] > maxV) maxV = arr[i];
     }
     final range = maxV - minV;
-    if (range < 1e-8) {
+    if (!range.isFinite || range < minRange) {
       return out;
     }
     final inv = 1.0 / range;

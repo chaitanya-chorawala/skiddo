@@ -71,6 +71,7 @@ class AudioPcmDecoder {
         timeoutMs: Long,
         computeNativeDsp: Boolean,
         simulateCancelAfterMs: Long = 0L,
+        preserveChannels: Boolean = true,
     ): Map<String, Any?> {
         val wallStartNs = SystemClock.elapsedRealtimeNanos()
         val cpuStartMs = Process.getElapsedCpuTime()
@@ -82,6 +83,7 @@ class AudioPcmDecoder {
         var pcmOutStream: BufferedOutputStream? = null
         var tempWriteBytes = 0L
         var tempFramesWritten = 0L
+        var tempChannelsWritten = 1
         var pcmWriteBuf = ByteBuffer.allocate(0).order(ByteOrder.LITTLE_ENDIAN)
         var pcmWriteBytes = ByteArray(0)
 
@@ -104,10 +106,10 @@ class AudioPcmDecoder {
         var nextMemSampleFrame = 0L
         var memSampleIntervalFrames = 44100L * 5L
 
-        // Streaming linear downsampler state (for Mode B temp float32 mono PCM file).
+        // Streaming linear downsampler state (per-channel when preserveChannels=true).
         var resamplePos = 0.0
-        var prevMono = 0f
-        var hasPrevMono = false
+        var prevFrame = FloatArray(0)
+        var hasPrevFrame = false
 
         fun sampleMemory() {
             val info = Debug.MemoryInfo()
@@ -117,61 +119,100 @@ class AudioPcmDecoder {
             if (info.dalvikPss > peakDalvikPssKb) peakDalvikPssKb = info.dalvikPss
         }
 
-        fun ensureTempWriteCapacity(maxOutFrames: Int) {
-            val neededBytes = maxOutFrames * 4
+        fun ensureTempWriteCapacity(maxOutSamples: Int) {
+            val neededBytes = maxOutSamples * 4
             if (pcmWriteBytes.size < neededBytes) {
                 pcmWriteBytes = ByteArray(neededBytes)
                 pcmWriteBuf = ByteBuffer.wrap(pcmWriteBytes).order(ByteOrder.LITTLE_ENDIAN)
             }
         }
 
-        fun writeDownsampledMono(interleaved: FloatArray, frameCount: Int, srcSr: Int, srcCh: Int) {
+        fun writeDownsampledPcm(interleaved: FloatArray, frameCount: Int, srcSr: Int, srcCh: Int) {
             val out = pcmOutStream ?: return
             if (frameCount <= 0 || srcSr <= 0 || srcCh <= 0) return
             val dstSr = targetSampleRateHz.coerceAtLeast(8000)
+            val outCh = if (preserveChannels) srcCh else 1
+            tempChannelsWritten = outCh
             val ratio = srcSr.toDouble() / dstSr.toDouble()
-            val maxOut = ((frameCount / ratio).toInt() + 4).coerceAtLeast(16)
-            ensureTempWriteCapacity(maxOut)
+            val maxOutFrames = ((frameCount / ratio).toInt() + 4).coerceAtLeast(16)
+            ensureTempWriteCapacity(maxOutFrames * outCh)
             pcmWriteBuf.clear()
-            var writtenHere = 0
+            var writtenFramesHere = 0
             val invCh = 1.0f / srcCh.toFloat()
+            if (prevFrame.size != outCh) {
+                prevFrame = FloatArray(outCh)
+                hasPrevFrame = false
+            }
 
             var idx = 0
             while (idx < frameCount) {
-                var mono = 0f
                 val base = idx * srcCh
-                for (c in 0 until srcCh) {
-                    val v = interleaved[base + c]
-                    mono += if (v.isFinite()) v else 0f
-                }
-                mono *= invCh
-                if (!hasPrevMono) {
-                    prevMono = mono
-                    hasPrevMono = true
-                    while (resamplePos <= 0.0 && writtenHere < maxOut) {
-                        pcmWriteBuf.putFloat(mono)
-                        writtenHere++
+                if (!hasPrevFrame) {
+                    if (preserveChannels) {
+                        for (c in 0 until outCh) {
+                            val v = interleaved[base + c]
+                            prevFrame[c] = if (v.isFinite()) v else 0f
+                        }
+                    } else {
+                        var mono = 0f
+                        for (c in 0 until srcCh) {
+                            val v = interleaved[base + c]
+                            mono += if (v.isFinite()) v else 0f
+                        }
+                        prevFrame[0] = mono * invCh
+                    }
+                    hasPrevFrame = true
+                    while (resamplePos <= 0.0 && writtenFramesHere < maxOutFrames) {
+                        for (c in 0 until outCh) {
+                            pcmWriteBuf.putFloat(prevFrame[c])
+                        }
+                        writtenFramesHere++
                         resamplePos += ratio
                     }
                     resamplePos -= 1.0
                 } else {
-                    while (resamplePos <= 0.0 && writtenHere < maxOut) {
+                    while (resamplePos <= 0.0 && writtenFramesHere < maxOutFrames) {
                         val frac = (1.0 + resamplePos).toFloat().coerceIn(0f, 1f)
-                        val sample = prevMono + (mono - prevMono) * frac
-                        pcmWriteBuf.putFloat(sample)
-                        writtenHere++
+                        if (preserveChannels) {
+                            for (c in 0 until outCh) {
+                                val raw = interleaved[base + c]
+                                val cur = if (raw.isFinite()) raw else 0f
+                                pcmWriteBuf.putFloat(prevFrame[c] + (cur - prevFrame[c]) * frac)
+                            }
+                        } else {
+                            var mono = 0f
+                            for (c in 0 until srcCh) {
+                                val v = interleaved[base + c]
+                                mono += if (v.isFinite()) v else 0f
+                            }
+                            val cur = mono * invCh
+                            pcmWriteBuf.putFloat(prevFrame[0] + (cur - prevFrame[0]) * frac)
+                        }
+                        writtenFramesHere++
                         resamplePos += ratio
                     }
-                    prevMono = mono
+                    if (preserveChannels) {
+                        for (c in 0 until outCh) {
+                            val v = interleaved[base + c]
+                            prevFrame[c] = if (v.isFinite()) v else 0f
+                        }
+                    } else {
+                        var mono = 0f
+                        for (c in 0 until srcCh) {
+                            val v = interleaved[base + c]
+                            mono += if (v.isFinite()) v else 0f
+                        }
+                        prevFrame[0] = mono * invCh
+                    }
                     resamplePos -= 1.0
                 }
                 idx++
             }
-            if (writtenHere > 0) {
-                val byteLen = writtenHere * 4
+            if (writtenFramesHere > 0) {
+                val byteLen = writtenFramesHere * outCh * 4
                 out.write(pcmWriteBytes, 0, byteLen)
                 tempWriteBytes += byteLen
-                tempFramesWritten += writtenHere
+                tempFramesWritten += writtenFramesHere
             }
         }
 
@@ -246,7 +287,7 @@ class AudioPcmDecoder {
                     nativeMeter?.processInterleaved(chunkFloatBuf, chunkFramesBuffered)
                 }
                 if (writeTempFile) {
-                    writeDownsampledMono(chunkFloatBuf, chunkFramesBuffered, sampleRateHz, channels)
+                    writeDownsampledPcm(chunkFloatBuf, chunkFramesBuffered, sampleRateHz, channels)
                 }
                 dspWallNs += SystemClock.elapsedRealtimeNanos() - dspT0
                 chunksProcessed++
@@ -463,6 +504,7 @@ class AudioPcmDecoder {
                 null
             },
             "tempPcmSampleRateHz" to if (writeTempFile) targetSampleRateHz.coerceAtLeast(8000) else null,
+            "tempPcmChannels" to if (writeTempFile) tempChannelsWritten else null,
             "tempPcmFrames" to if (writeTempFile) tempFramesWritten else 0L,
             "tempPcmBytes" to if (writeTempFile) tempWriteBytes else 0L,
             "tempFileCleanedUp" to if (tempOutputFile != null) !tempOutputFile.exists() else true,

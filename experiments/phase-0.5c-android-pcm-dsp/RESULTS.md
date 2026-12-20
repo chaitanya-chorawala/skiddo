@@ -232,3 +232,64 @@ Exact numerical parity to **6 decimal places**, and Dart AOT is within **`1.11×
 | 4 | **Hook-region heuristic feasibility** | **`REMEDIATE`** *(validate on real music)* | Deterministic SSM + energy + onset + novelty pipeline runs in **`~23 ms`** (even throttled) and hits `100%` on synthetic `A-B-A-B-C-B` (score `0.97`). However, synthetic success does **not** prove real-world chorus quality, and steady tones produced low-confidence false BPM (`103.6 BPM`, conf `0.066`). Phase 3 must add a minimum confidence floor and benchmark against a local non-committed 30–50 track multi-genre labeled set. |
 | 5 | **Foreground, background or batched analysis strategy** | **`REMEDIATE`** *(add thermal/pacing guards)* | Unthrottled sustained runs triggered Pixel 6a `Thermal Status: 1` (`~6–18×` slowdown, `57.7°C` charger skin temp). Do **not** run multi-worker parallel batches or `mediaPlayback` FGS abuse. Use a **single resumable, cancellable in-app isolate queue**, check `PowerManager.getCurrentThermalStatus()` (pause/yield at `>= THROTTLE_LIGHT` or active crossfades), and pace inter-track analysis cleanly. |
 | 6 | **Memory and throughput constraints** | **`REMEDIATE`** *(re-baseline budgets & storage)* | Unthrottled cool throughput (`~31–46×` RTF; `~1.4–2.6 s` per 60 s track) meets Phase 3 goals; throttled throughput drops to `~4–6×` RTF (`~12–18 s` per 60 s track). **Two provisional targets must be updated before Phase 3:** (a) gzipped `float32` `frames_blob` (`~31 KB/min` ≈ `54 MB` for 500×3.5 min) exceeds `5–30 MB` — store quantized `int8`/`float16` or per-track flat cache files rather than bloating SQLite; (b) `long_240s` Mode B pushed total PSS to `174 MB` (`+120 MB` above baseline) — profile/bound Dart heap growth and prefer direct streaming or smaller buffers over repeated 20 MiB temp files. |
+
+---
+
+## 7. Independent Review Remediation (Post-`5ee9c5a`)
+
+All original raw benchmark evidence in [phase_05c_raw.jsonl](./results/phase_05c_raw.jsonl) and [phase_05c_summary.csv](./results/phase_05c_summary.csv) is preserved unchanged. The findings below document the targeted remediation of the two issues raised during independent review.
+
+### 7.1 Issue 1 — Dart BS.1770 Stereo Loudness Handling
+
+- **Original finding:** On `ref_1khz_m20_stereo_48k.wav` (dual-mono stereo 1 kHz @ `-20 dBFS` peak), Kotlin `NativeLufsMeter` reported **`-19.993206 LKFS`**, while Mode B Dart DSP reported **`-22.986693 LKFS`** (`-3.00 LU` error; `~5.0–5.2 LU` error on uncorrelated/detuned stereo fixtures).
+- **Root cause:** `LufsMeter` already implemented independent per-channel ITU-R BS.1770-4 K-weighting and weighted mean-square summation (`sum(G_i * z_i)`), but:
+  1. `DspPipeline.analyzeChunks()` hardcoded `channels: 1`, and `DspPipeline.analyzeMonoFloat32File()` only supported mono PCM.
+  2. `AudioPcmDecoder.kt` (`writeDownsampledMono`) averaged stereo `(L + R) / 2` to mono **before** writing the Mode B temp PCM file passed to Dart.
+- **Code changes:**
+  - `lib/dsp/dsp_pipeline.dart`: Added `channels` parameter (default `1`) and frame-splitting carryover buffer to `analyzeChunks()`; passed interleaved multi-channel chunks directly to `LufsMeter` before downmixing into a separate reusable mono buffer strictly for RMS/STFT/chroma; added `analyzePcmFloat32File()` and `benchmarkCoreLufsOnFloat32File()` (keeping existing mono wrappers for backwards compatibility).
+  - `android/.../AudioPcmDecoder.kt`, `MainActivity.kt`, `lib/services/benchmark_runner.dart`: Updated Mode B temp PCM export to preserve interleaved channels (`preserveChannels = true` default), returned `tempPcmChannels`, and updated `benchmarkNativeLufsOnPcmFile` to accept `channels`.
+- **Before / After Numerical Verification (Desktop Dart, 48 kHz float32, compared against Pixel 6a Kotlin reference from `phase_05c_raw.jsonl`):**
+
+| Signal (5 s, 1 kHz sine @ 48 kHz) | Before (Mode B / Mono Downmix) | Kotlin Ref (`phase_05c_raw.jsonl`) | After (Dart `DspPipeline`) | Tolerance / Note |
+|---|---:|---:|---:|---|
+| Mono `-20 dBFS` peak | `-22.986693 LKFS` (22.05 kHz resampled) | `-23.003506 LKFS` | **`-23.003602 LKFS`** | Δ = `0.000096 LU` vs Kotlin (16-bit WAV vs f32) |
+| Dual-mono stereo `-20 dBFS` peak | **`-22.986693 LKFS`** (`-3.00 LU` err) | `-19.993206 LKFS` | **`-19.993302 LKFS`** | `+3.0103 LU` over mono; Δ = `0.000096 LU` vs Kotlin |
+| Anti-phase stereo (`L=+s, R=-s`, `-20 dBFS`) | *(would cancel to silence)* | — | **`-19.993302 LKFS`** | Identical to dual-mono (`Δ < 1e-6`) |
+| Left-only (`L=-20 dBFS, R=0`) | — | — | **`-23.003602 LKFS`** | Matches mono (`Δ < 1e-6`) |
+| Right-only (`L=0, R=-20 dBFS`) | — | — | **`-23.003602 LKFS`** | Matches mono (`Δ < 1e-6`) |
+| Asymmetric (`L=-20 dBFS, R=-26 dBFS`) | — | — | **`-22.030374 LKFS`** | Matches theory (`-23.0036 + 0.9732 = -22.0304`) |
+| Stereo digital silence (10 s) | `gated_silence` | `gated_silence` | **`gated_silence` (`null`)** | Peak `0.0` |
+
+### 7.2 Issue 2 — Zero-Score Hook Candidates for Silent Audio
+
+- **Original finding:** On `silence_10s_44k.wav` in `phase_05c_raw.jsonl`, `HookHeuristic.detect()` returned a bogus zero-score candidate (`startMs: 0, endMs: 4000, score: 0.0`).
+- **Root cause:** `HookHeuristic.detect()` never checked signal audibility or feature validity before sliding windows and running non-maximum suppression. Even when `_minMaxNormalize()` returned all zeros, every window was still emitted with `score = 0.0` and the first window was returned.
+- **Code changes (`lib/dsp/hook_heuristic.dart`):**
+  - Added an ITU-R BS.1770-4-aligned absolute silence floor (`_absSilenceGateRms = 10^(-70 / 20) ≈ 3.162e-4`) — rejecting pure silence and near-silence below `-70 dBFS` without rejecting genuinely quiet music (e.g., `-40 dBFS` acoustic tracks).
+  - Required non-degenerate chroma or spectral/onset feature activity before building the SSM.
+  - Excluded silent or featureless seconds from SSM off-diagonal repetition matching and skipped candidate windows whose mean RMS is below `_absSilenceGateRms`.
+  - Rejected non-finite or zero/near-zero candidate scores (`< 1e-4`) and applied `minRange` guards in `_minMaxNormalize()` (`1e-5` for RMS, `1e-6` otherwise) so numerical/dither noise is not amplified to `[0, 1]`.
+- **Before / After Verification (Desktop Dart):**
+
+| Input | Before | After |
+|---|---|---|
+| 10 s digital silence (`44.1 kHz`) | 1 candidate (`0–4000 ms`, `score = 0.0`) | **`0` candidates (`[]`)** |
+| 15 s `-80 dBFS` white noise (`22.05 kHz`) | — | **`0` candidates (`[]`)** |
+| 15 s `-74 dBFS` faint 440 Hz tone | — | **`0` candidates (`[]`)** |
+| 120 s quiet `A-B-A-B-C-B` (`-40 dBFS` gain) | — | **`3` candidates, top `60,000–80,000 ms` (`score = 0.9855`, chorus B)** |
+| 120 s full-scale `A-B-A-B-C-B` | top `60,000–80,000 ms` | **`3` candidates, top `60,000–80,000 ms` (`score = 0.9885`, chorus B)** |
+| Short (2 s) and empty (0 frames) inputs | `0` candidates | **`0` candidates (`[]`)** |
+
+### 7.3 Remediation Verification Status
+
+- `dart format --output=none --set-exit-if-changed lib test` — **PASS** (`11 files, 0 changed`).
+- `flutter analyze` — **PASS** (`No issues found!`).
+- `flutter test -r expanded` — **PASS** (`22/22` passed; +5 new regression tests covering stereo BS.1770 parity/anti-phase/L-only/R-only/asymmetric/odd-chunk-split and silent/near-silent/quiet-music/empty hooks).
+- Android Kotlin compilation check — verified via Gradle/Flutter build task (see completion report).
+- **Re-running full 28.7-min Pixel 6a benchmark suite post-remediation:** **NOT PERFORMED** (original `phase_05c_raw.jsonl` evidence preserved unchanged; desktop unit/numerical checks verified parity with the existing Pixel 6a Kotlin reference values).
+
+### 7.4 Remaining Limitations
+
+- Preserving stereo channels in Mode B temp float32 PCM doubles the temp file size for stereo tracks (e.g., `~40.38 MiB` for a 4-minute stereo track at `22,050 Hz`). This reinforces Recommendation #2: in production Phase 3, compute per-channel BS.1770 loudness + sample peak inline in Kotlin during decode so the Dart DSP isolate only needs mono PCM.
+- Near-silent broadband noise *above* `-70 dBFS` (e.g., `-60 dBFS` steady room hiss) is intentionally not rejected purely by an arbitrary dBFS cutoff so quiet real music is preserved; Phase 3 should calibrate a confidence floor on a local non-committed multi-genre corpus.
+- All prior `NOT PERFORMED` items in Section 3 (unplugged battery drain, real-music hook/BPM evaluation, true peak, polyphase resampling, `> 2ch` hardware decode, API 26–35, `content://` URIs, concurrent playback) remain open.

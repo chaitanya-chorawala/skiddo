@@ -61,6 +61,43 @@ void main() {
         expect(r1.rawFeatureBlobBytes, r3.rawFeatureBlobBytes);
       },
     );
+
+    test(
+      'preserves stereo LUFS across odd chunk sizes splitting L/R frames',
+      () {
+        const sr = 48000;
+        const frames = sr * 2;
+        final amp = math.pow(10.0, -20.0 / 20.0).toDouble();
+        final stereo = Float32List(frames * 2);
+        for (var i = 0; i < frames; i++) {
+          final s = amp * math.sin(2.0 * math.pi * 1000.0 * i / sr);
+          stereo[i * 2] = s;
+          stereo[i * 2 + 1] = -s; // anti-phase stereo
+        }
+
+        final whole = DspPipeline.analyzeChunks(
+          sampleRateHz: sr,
+          channels: 2,
+          chunks: <Float32List>[stereo],
+          includeSpectral: false,
+        );
+        final splitOdd = DspPipeline.analyzeChunks(
+          sampleRateHz: sr,
+          channels: 2,
+          chunks: _sliceIntoChunks(
+            stereo,
+            1009,
+          ), // odd sample count splits L/R!
+          chunkFrames: 504,
+          includeSpectral: false,
+        );
+
+        expect(splitOdd.totalFrames, frames);
+        expect(splitOdd.lufs.status, 'ok');
+        expect(splitOdd.lufs.lufs!, closeTo(whole.lufs.lufs!, 1e-6));
+        expect(splitOdd.lufs.lufs!, closeTo(-20.00, 0.15));
+      },
+    );
   });
 
   group('Numerical & duration edge cases', () {

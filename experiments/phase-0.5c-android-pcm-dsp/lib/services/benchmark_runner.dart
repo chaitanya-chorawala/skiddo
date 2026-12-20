@@ -9,13 +9,15 @@ import '../dsp/dsp_pipeline.dart';
 Future<Map<String, Object?>> _runFullDspIsolate({
   required String path,
   required int sampleRateHz,
+  required int channels,
   required int chunkFrames,
   required bool includeSpectral,
 }) {
   return Isolate.run(() {
-    final res = DspPipeline.analyzeMonoFloat32File(
+    final res = DspPipeline.analyzePcmFloat32File(
       path: path,
       sampleRateHz: sampleRateHz,
+      channels: channels,
       chunkFrames: chunkFrames,
       includeSpectral: includeSpectral,
     );
@@ -26,12 +28,14 @@ Future<Map<String, Object?>> _runFullDspIsolate({
 Future<Map<String, Object?>> _runCoreLufsIsolate({
   required String path,
   required int sampleRateHz,
+  required int channels,
   required int chunkFrames,
 }) {
   return Isolate.run(
-    () => DspPipeline.benchmarkCoreLufsOnMonoFloat32File(
+    () => DspPipeline.benchmarkCoreLufsOnFloat32File(
       path: path,
       sampleRateHz: sampleRateHz,
+      channels: channels,
       chunkFrames: chunkFrames,
     ),
   );
@@ -66,6 +70,7 @@ class BenchmarkRunner {
     int timeoutMs = 60000,
     bool computeNativeDsp = true,
     int simulateCancelAfterMs = 0,
+    bool preserveChannels = true,
   }) async {
     final res = await _channel.invokeMapMethod<String, Object?>('decodeFile', {
       'filePath': filePath,
@@ -75,6 +80,7 @@ class BenchmarkRunner {
       'timeoutMs': timeoutMs,
       'computeNativeDsp': computeNativeDsp,
       'simulateCancelAfterMs': simulateCancelAfterMs,
+      'preserveChannels': preserveChannels,
     });
     return res ?? <String, Object?>{'ok': false, 'error': 'null result'};
   }
@@ -82,16 +88,16 @@ class BenchmarkRunner {
   Future<Map<String, Object?>> _nativeLufsOnPcm({
     required String pcmPath,
     required int sampleRateHz,
+    required int channels,
     required int chunkFrames,
   }) async {
-    final res = await _channel.invokeMapMethod<String, Object?>(
-      'benchmarkNativeLufsOnPcmFile',
-      {
-        'pcmPath': pcmPath,
-        'sampleRateHz': sampleRateHz,
-        'chunkFrames': chunkFrames,
-      },
-    );
+    final res = await _channel
+        .invokeMapMethod<String, Object?>('benchmarkNativeLufsOnPcmFile', {
+          'pcmPath': pcmPath,
+          'sampleRateHz': sampleRateHz,
+          'channels': channels,
+          'chunkFrames': chunkFrames,
+        });
     return res ?? <String, Object?>{'ok': false, 'error': 'null result'};
   }
 
@@ -292,6 +298,7 @@ class BenchmarkRunner {
       final okDec = dec['ok'] == true;
       final tempPath = dec['tempPcmPath'] as String?;
       final tempSr = (dec['tempPcmSampleRateHz'] as num?)?.toInt() ?? 22050;
+      final tempCh = (dec['tempPcmChannels'] as num?)?.toInt() ?? 1;
       Map<String, Object?>? dartJson;
       var deletedTemp = true;
 
@@ -300,6 +307,7 @@ class BenchmarkRunner {
           dartJson = await _runFullDspIsolate(
             path: tempPath,
             sampleRateHz: tempSr,
+            channels: tempCh,
             chunkFrames: chunkFrames,
             includeSpectral: includeSpectral,
           );
@@ -641,6 +649,7 @@ class BenchmarkRunner {
       );
       final pcmPath = prep['tempPcmPath'] as String?;
       final pcmSr = (prep['tempPcmSampleRateHz'] as num?)?.toInt() ?? 22050;
+      final pcmCh = (prep['tempPcmChannels'] as num?)?.toInt() ?? 1;
       if (pcmPath != null) {
         try {
           final kotlinTimes = <double>[];
@@ -651,11 +660,13 @@ class BenchmarkRunner {
             final kRes = await _nativeLufsOnPcm(
               pcmPath: pcmPath,
               sampleRateHz: pcmSr,
+              channels: pcmCh,
               chunkFrames: 16384,
             );
             final dRes = await _runCoreLufsIsolate(
               path: pcmPath,
               sampleRateHz: pcmSr,
+              channels: pcmCh,
               chunkFrames: 16384,
             );
             lastK = kRes;

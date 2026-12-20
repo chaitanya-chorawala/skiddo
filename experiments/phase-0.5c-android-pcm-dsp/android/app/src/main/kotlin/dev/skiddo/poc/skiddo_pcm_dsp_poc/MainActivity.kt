@@ -110,6 +110,7 @@ class MainActivity : FlutterActivity() {
                     val timeoutMs = call.argument<Number>("timeoutMs")?.toLong() ?: 60_000L
                     val computeNativeDsp = call.argument<Boolean>("computeNativeDsp") ?: true
                     val simulateCancelAfterMs = call.argument<Number>("simulateCancelAfterMs")?.toLong() ?: 0L
+                    val preserveChannels = call.argument<Boolean>("preserveChannels") ?: true
 
                     val tempFile = if (mode == "temp_pcm_file") {
                         File(cacheDir, "skiddo_05c_${tempSeq.incrementAndGet()}.f32.pcm")
@@ -129,6 +130,7 @@ class MainActivity : FlutterActivity() {
                             timeoutMs = timeoutMs,
                             computeNativeDsp = computeNativeDsp,
                             simulateCancelAfterMs = simulateCancelAfterMs,
+                            preserveChannels = preserveChannels,
                         )
                         runOnUiThread { result.success(res) }
                     }
@@ -137,13 +139,14 @@ class MainActivity : FlutterActivity() {
                 "benchmarkNativeLufsOnPcmFile" -> {
                     val pcmPath = call.argument<String>("pcmPath")
                     val sampleRateHz = call.argument<Int>("sampleRateHz") ?: 22050
+                    val channels = (call.argument<Int>("channels") ?: 1).coerceAtLeast(1)
                     val chunkFrames = (call.argument<Int>("chunkFrames") ?: 16384).coerceIn(512, 131_072)
                     if (pcmPath.isNullOrBlank()) {
                         result.error("INVALID_PATH", "pcmPath is empty", null)
                         return@setMethodCallHandler
                     }
                     decodeExecutor.execute {
-                        val res = runNativeLufsOnMonoFloat32File(pcmPath, sampleRateHz, chunkFrames)
+                        val res = runNativeLufsOnFloat32File(pcmPath, sampleRateHz, channels, chunkFrames)
                         runOnUiThread { result.success(res) }
                     }
                 }
@@ -175,19 +178,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun runNativeLufsOnMonoFloat32File(
+    private fun runNativeLufsOnFloat32File(
         pcmPath: String,
         sampleRateHz: Int,
+        channels: Int,
         chunkFrames: Int,
     ): Map<String, Any?> {
         val t0 = SystemClock.elapsedRealtimeNanos()
         val cpu0 = Process.getElapsedCpuTime()
         return try {
+            val safeCh = channels.coerceAtLeast(1)
             val file = File(pcmPath)
-            val meter = NativeLufsMeter(sampleRateHz, 1)
-            val byteBuf = ByteArray(chunkFrames * 4)
+            val meter = NativeLufsMeter(sampleRateHz, safeCh)
+            val frameBytes = safeCh * 4
+            val byteBuf = ByteArray(chunkFrames * frameBytes)
             val bb = ByteBuffer.wrap(byteBuf).order(ByteOrder.LITTLE_ENDIAN)
-            val floatBuf = FloatArray(chunkFrames)
+            val floatBuf = FloatArray(chunkFrames * safeCh)
 
             BufferedInputStream(FileInputStream(file), 64 * 1024).use { input ->
                 while (true) {
@@ -197,11 +203,12 @@ class MainActivity : FlutterActivity() {
                         if (n <= 0) break
                         filled += n
                     }
-                    val frames = filled / 4
+                    val frames = filled / frameBytes
                     if (frames <= 0) break
+                    val samples = frames * safeCh
                     bb.position(0)
-                    bb.limit(frames * 4)
-                    for (i in 0 until frames) {
+                    bb.limit(samples * 4)
+                    for (i in 0 until samples) {
                         floatBuf[i] = bb.float
                     }
                     meter.processInterleaved(floatBuf, frames)
